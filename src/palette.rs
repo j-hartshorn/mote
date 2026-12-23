@@ -1,6 +1,8 @@
 use clap::ValueEnum;
 use ratatui::style::Color;
 
+const STOPS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Palette {
     Aurora,
@@ -14,55 +16,87 @@ pub enum Palette {
 }
 
 impl Palette {
-    fn stops(self) -> [[u8; 3]; 4] {
+    fn stops(self) -> [[u8; 3]; STOPS] {
         match self {
             Self::Aurora => [
-                [72, 120, 190],
-                [70, 190, 180],
-                [130, 220, 160],
-                [170, 130, 210],
+                [125, 85, 175],
+                [90, 95, 185],
+                [65, 120, 195],
+                [55, 155, 185],
+                [65, 185, 160],
+                [110, 210, 140],
+                [165, 228, 150],
+                [215, 240, 185],
             ],
             Self::Ocean => [
-                [40, 80, 150],
-                [50, 130, 190],
-                [90, 185, 210],
-                [180, 225, 225],
+                [50, 65, 140],
+                [45, 90, 165],
+                [45, 120, 185],
+                [55, 150, 195],
+                [75, 178, 200],
+                [115, 203, 205],
+                [165, 222, 215],
+                [215, 238, 230],
             ],
             Self::Dusk => [
-                [90, 80, 160],
-                [160, 100, 170],
-                [220, 130, 150],
-                [240, 185, 150],
+                [75, 75, 150],
+                [110, 80, 165],
+                [150, 90, 170],
+                [185, 100, 165],
+                [215, 120, 150],
+                [235, 150, 140],
+                [245, 182, 145],
+                [250, 215, 170],
             ],
             Self::Ember => [
-                [130, 50, 50],
-                [200, 90, 60],
-                [230, 145, 80],
-                [245, 205, 140],
+                [110, 45, 70],
+                [150, 50, 60],
+                [190, 65, 50],
+                [218, 92, 50],
+                [235, 125, 60],
+                [245, 160, 80],
+                [248, 195, 115],
+                [250, 225, 165],
             ],
             Self::Forest => [
-                [50, 95, 80],
-                [85, 140, 90],
-                [150, 180, 105],
-                [215, 210, 150],
+                [40, 80, 85],
+                [45, 105, 90],
+                [60, 130, 90],
+                [90, 152, 90],
+                [130, 172, 95],
+                [170, 190, 110],
+                [205, 205, 135],
+                [232, 222, 175],
             ],
             Self::Sakura => [
-                [150, 110, 150],
-                [215, 140, 170],
-                [240, 180, 195],
-                [245, 220, 215],
+                [110, 90, 145],
+                [145, 100, 155],
+                [180, 112, 160],
+                [210, 130, 165],
+                [230, 155, 178],
+                [240, 180, 192],
+                [246, 205, 208],
+                [248, 228, 222],
             ],
             Self::Sand => [
-                [125, 105, 95],
-                [175, 145, 115],
-                [210, 185, 145],
-                [235, 220, 190],
+                [105, 85, 95],
+                [135, 102, 95],
+                [162, 122, 98],
+                [185, 145, 108],
+                [205, 167, 125],
+                [220, 188, 148],
+                [232, 207, 175],
+                [242, 226, 205],
             ],
             Self::Moon => [
-                [85, 95, 115],
-                [130, 142, 165],
-                [175, 187, 205],
-                [225, 230, 240],
+                [70, 80, 115],
+                [92, 104, 138],
+                [116, 130, 160],
+                [142, 156, 180],
+                [168, 181, 198],
+                [193, 203, 214],
+                [216, 221, 224],
+                [238, 236, 228],
             ],
         }
     }
@@ -70,8 +104,8 @@ impl Palette {
     /// `tone` picks a point along the gradient, `glow` fades it towards black. Both are 0 to 1.
     pub fn colour(self, tone: f32, glow: f32) -> Color {
         let stops = self.stops();
-        let position = tone.clamp(0.0, 1.0) * (stops.len() - 1) as f32;
-        let index = (position as usize).min(stops.len() - 2);
+        let position = tone.clamp(0.0, 1.0) * (STOPS - 1) as f32;
+        let index = (position as usize).min(STOPS - 2);
         let mix = position - index as f32;
         let brightness = 0.15 + 0.85 * glow.clamp(0.0, 1.0);
         let channel = |i: usize| {
@@ -89,12 +123,22 @@ mod tests {
 
     #[test]
     fn gradient_runs_from_first_stop_to_last() {
-        assert_eq!(Palette::Moon.colour(0.0, 1.0), Color::Rgb(85, 95, 115));
-        assert_eq!(Palette::Moon.colour(1.0, 1.0), Color::Rgb(225, 230, 240));
+        assert_eq!(Palette::Moon.colour(0.0, 1.0), Color::Rgb(70, 80, 115));
+        assert_eq!(Palette::Moon.colour(1.0, 1.0), Color::Rgb(238, 236, 228));
     }
 
     #[test]
     fn low_glow_is_dimmer() {
-        assert_eq!(Palette::Moon.colour(1.0, 0.0), Color::Rgb(34, 35, 36));
+        assert_eq!(Palette::Moon.colour(1.0, 0.0), Color::Rgb(36, 35, 34));
+    }
+
+    #[test]
+    fn every_gradient_brightens_so_louder_sound_looks_louder() {
+        for palette in Palette::value_variants() {
+            let luminance = palette.stops().map(|[red, green, blue]| {
+                0.2126 * f32::from(red) + 0.7152 * f32::from(green) + 0.0722 * f32::from(blue)
+            });
+            assert!(luminance.is_sorted(), "{palette:?}: {luminance:?}");
+        }
     }
 }
