@@ -154,14 +154,21 @@ impl App {
 
     /// Returns false when it's time to quit.
     fn on_key(&mut self, key: KeyEvent) -> bool {
-        self.hold
-            .take_if(|hold| key.kind == KeyEventKind::Release || hold.key != key.code);
+        let held = self
+            .hold
+            .as_ref()
+            .is_some_and(|hold| is_same_key(hold.key, key.code));
+        if key.kind == KeyEventKind::Release {
+            if held && let Some(hold) = self.hold.take() {
+                self.on_tap(hold.key);
+            }
+            return true;
+        }
         let is_arrow = matches!(
             key.code,
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
         );
-        let is_repeat = key.kind == KeyEventKind::Repeat || self.hold.is_some();
-        if key.kind == KeyEventKind::Release || (is_repeat && !is_arrow) {
+        if (held || key.kind == KeyEventKind::Repeat) && !is_arrow {
             return true;
         }
         if key.code == KeyCode::Char('q')
@@ -180,22 +187,12 @@ impl App {
                 return true;
             }
             KeyCode::Char('p' | 'P') => {
-                self.hold(key.code, Menu::Pattern(self.pattern));
-                let step = if key.code == KeyCode::Char('p') {
-                    1
-                } else {
-                    -1
-                };
-                self.pattern = cycle(self.pattern, step);
+                self.press_or_hold(key.code, Menu::Pattern(self.pattern));
+                return true;
             }
             KeyCode::Char('c' | 'C') => {
-                self.hold(key.code, Menu::Palette(self.palette));
-                let step = if key.code == KeyCode::Char('c') {
-                    1
-                } else {
-                    -1
-                };
-                self.palette = cycle(self.palette, step);
+                self.press_or_hold(key.code, Menu::Palette(self.palette));
+                return true;
             }
             KeyCode::Up => self.speed = (self.speed + 1).min(SPEEDS.len() - 1),
             KeyCode::Down => self.speed = self.speed.saturating_sub(1),
@@ -237,15 +234,28 @@ impl App {
         }
     }
 
-    // Without release events, a tap would look the same as a hold.
-    fn hold(&mut self, key: KeyCode, menu: Menu) {
+    /// Waits for the release to tell a tap from a hold, if the terminal reports releases.
+    fn press_or_hold(&mut self, key: KeyCode, menu: Menu) {
         if self.reports_releases {
             self.hold = Some(Hold {
                 key,
                 since: Instant::now(),
                 menu,
             });
+        } else {
+            self.on_tap(key);
         }
+    }
+
+    fn on_tap(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Char('p') => self.pattern = cycle(self.pattern, 1),
+            KeyCode::Char('P') => self.pattern = cycle(self.pattern, -1),
+            KeyCode::Char('c') => self.palette = cycle(self.palette, 1),
+            KeyCode::Char('C') => self.palette = cycle(self.palette, -1),
+            _ => return,
+        }
+        self.notify(self.summary());
     }
 
     fn open_held_menu(&mut self) {
@@ -337,6 +347,14 @@ impl App {
     }
 }
 
+// Letting go of shift first turns the release of P into a release of p.
+fn is_same_key(a: KeyCode, b: KeyCode) -> bool {
+    match (a, b) {
+        (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
+        _ => a == b,
+    }
+}
+
 fn cycle<T: ValueEnum + PartialEq>(current: T, step: isize) -> T {
     let all = T::value_variants();
     let index = index_of(current) as isize;
@@ -418,20 +436,38 @@ mod tests {
         app.open_held_menu();
     }
 
+    fn release(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..KeyEvent::from(code)
+        });
+    }
+
     #[test]
-    fn holding_opens_a_menu_and_tapping_does_not() {
+    fn a_tap_acts_when_the_key_is_let_go() {
         let mut app = app();
         hold_for(&mut app, KeyCode::Char('p'), Duration::from_millis(300));
-        assert_eq!(app.menu, None);
-        let release = KeyEvent {
-            kind: KeyEventKind::Release,
-            ..KeyEvent::from(KeyCode::Char('p'))
-        };
-        app.on_key(release);
-        assert!(app.hold.is_none());
+        assert_eq!((app.pattern, app.menu), (Pattern::Flow, None));
+        release(&mut app, KeyCode::Char('p'));
+        assert_eq!((app.pattern, app.menu), (Pattern::Drift, None));
+    }
 
+    #[test]
+    fn holding_opens_a_menu_without_changing_anything() {
+        let mut app = app();
         hold_for(&mut app, KeyCode::Char('c'), HOLD_SECS);
+        release(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.palette, Palette::Aurora);
         assert_eq!(app.menu, Some(Menu::Palette(Palette::Aurora)));
+    }
+
+    #[test]
+    fn a_shifted_tap_survives_letting_go_of_shift_first() {
+        let mut app = app();
+        hold_for(&mut app, KeyCode::Char('P'), Duration::ZERO);
+        release(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.pattern, Pattern::Reeds);
+        assert!(app.hold.is_none());
     }
 
     #[test]
@@ -441,6 +477,7 @@ mod tests {
         for _ in 0..5 {
             press(&mut app, KeyCode::Char('p'));
         }
+        release(&mut app, KeyCode::Char('p'));
         assert_eq!(app.pattern, Pattern::Drift);
     }
 
@@ -458,11 +495,11 @@ mod tests {
         hold_for(&mut app, KeyCode::Char('p'), HOLD_SECS);
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
-        assert_eq!((app.pattern, app.menu), (Pattern::Orbit, None));
+        assert_eq!((app.pattern, app.menu), (Pattern::Drift, None));
 
         hold_for(&mut app, KeyCode::Char('p'), HOLD_SECS);
         press(&mut app, KeyCode::Down);
         assert!(press(&mut app, KeyCode::Esc));
-        assert_eq!((app.pattern, app.menu), (Pattern::Orbit, None));
+        assert_eq!((app.pattern, app.menu), (Pattern::Drift, None));
     }
 }
