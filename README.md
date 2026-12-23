@@ -1,52 +1,91 @@
-# mote
+<div align="center">
 
-Calm particles for a spare terminal pane. Something slow to look at while you think, or while an agent works.
+# · m o t e ·
+
+**a little weather for your terminal**
+
+<img src="assets/black-hole.gif" alt="A black hole drawn in glowing terminal dots, its disk bent into an arch by gravity" width="768">
+
+</div>
+
+Coding involves a lot of waiting. For builds, for agents, for the thought you nearly had.
+
+mote fills a spare pane with something slow to look at while you do. Put some music on and it listens too.
 
 ```sh
-cargo install --path .
+cargo install --git https://github.com/j-hartshorn/mote
 mote
-mote --pattern waves --colours ocean --density 2
-mote --sound
 ```
 
-`mote --help` lists every option.
+## Things to stare at
+
+| | | | |
+| :-: | :-: | :-: | :-: |
+| <img src="assets/chladni.gif" alt="chladni pattern" width="200"> | <img src="assets/incense.gif" alt="incense pattern" width="200"> | <img src="assets/ridges.gif" alt="ridges pattern" width="200"> | <img src="assets/river.gif" alt="river pattern" width="200"> |
+| **chladni**<br>sand on a singing plate | **incense**<br>smoke, minus the smell | **ridges**<br>your music as mountains | **river**<br>going nowhere, nicely |
+| <img src="assets/flow.gif" alt="flow pattern" width="200"> | <img src="assets/mandala.gif" alt="mandala pattern" width="200"> | <img src="assets/borealis.gif" alt="borealis pattern" width="200"> | <img src="assets/waterfall.gif" alt="waterfall pattern" width="200"> |
+| **flow**<br>ribbons on a slow current | **mandala**<br>the plate, but round | **borealis**<br>no flight to Tromsø needed | **waterfall**<br>a spectrogram, falling |
+
+Also: `drift` `orbit` `waves` `rain` `fireflies` `ripples` `helix` `breathe` `lanterns` `halo` `reeds` `eddies` `harmonograph` `black-hole`
+
+And fifteen palettes to pour over them:
+
+<img src="assets/palettes.png" alt="The fifteen colour palettes" width="806">
+
+## Some good places to start
+
+```sh
+mote -p black-hole -c ember            # gargantuan
+mote -p chladni -c vapour --sound      # physics lesson, 1986
+mote -p incense -c moon                # deep breath
+mote -p ridges -c moon --sound         # unknown pleasures
+mote -p rain -c forest -d 2 -s 2       # barely there
+```
 
 ## Keys
 
-| Key | Action |
+| | |
 | --- | --- |
-| `p` / `P` | Next / previous pattern |
-| `c` / `C` | Next / previous colours |
-| `↑` / `↓` | Speed |
-| `→` / `←` | Density |
-| `s` | React to system sound |
-| `space` | Pause |
-| Hold `p` or `c` | Open a menu: arrows to preview, `Enter` to keep, `Esc` to go back |
-| `?` | Show the keys |
-| `q` or `Esc` | Quit |
+| `p` `c` | next pattern, next colours (`shift` to go back) |
+| hold `p` or `c` | pick from a menu |
+| `↑` `↓` | speed |
+| `←` `→` | density |
+| `s` | listen to the music |
+| `space` | hold still |
+| `?` | show the keys |
+| `q` | back to work |
 
-**Patterns:** flow, drift, orbit, waves, rain, fireflies, ripples, helix, borealis, breathe, lanterns
+## It listens
 
-**Spectrogram patterns:** waterfall, halo, ridges, reeds. These draw the sound itself, coloured by loudness. With sound off, they show slow, made-up shapes.
+Press `s` and mote hears whatever your Mac is playing. No Spotify login, just one permission prompt from macOS. Every particle has its own pitch and glints when it's played. Quiet verses thin out, choruses fill back up. It never speeds up or flashes to the beat, because you're supposed to be concentrating.
 
-**Morphing patterns:** eddies, river, chladni, mandala, harmonograph. These never stop evolving, and the balance of low and high pitches steers them. Bass brings out broad shapes and treble brings out fine ones.
+Sound is analysed in memory and goes nowhere else.
 
-**Black hole:** a glowing disk whose light bends around the hole. Sound falls in from the rim, brightening it on the way.
+<details>
+<summary><b>It isn't listening</b></summary>
+<br>
 
-**Incense:** a thread of smoke that breaks into curls. Loud moments leave the stick as brighter smoke and ride up with it.
+- Listening needs macOS 14.6 or later. Everything else works without it.
+- macOS asks for permission the first time. If you said no, change it in System Settings > Privacy & Security > Screen & System Audio Recording.
+- Your terminal app has to declare that it captures system audio. [Rex](https://www.superlogical.com/rex/docs) does. Ghostty and iTerm don't seem to.
+- If your output device is also a microphone, as some USB headsets are, mote can't tap it.
 
-**Colours:** aurora, ocean, dusk, ember, forest, sakura, sand, moon, garnet, nebula, patina, rainbow, peacock, reef, vapour
+</details>
 
-## Sound
+## Under the hood
 
-With `--sound` or `s`, music makes the particles shimmer. The sound is split into 24 bands, and each particle glints when its own part of that range is playing. Quiet passages thin the particles out and loud ones fill the pane back up, compared with the last minute or so of music. Sound never changes the speed. Without music, everything dims but keeps moving. Audio is analysed in memory, and never recorded or sent anywhere.
+- **Everything is braille.** Each character cell is a 2×4 grid of dots, so a terminal has more pixels than you'd think.
+- **The black hole is (mostly) real.** Every particle orbits a flat disk. The arch is what's left after its light bends around the hole, using [Poutanen's approximation](https://arxiv.org/abs/1909.05732) checked against traced rays.
+- **The sand never repeats itself.** Each figure blends sixteen vibrations, and each runs on a prime-number clock so they practically never line up the same way twice.
+- **It's light.** Usually 2 to 5% of one core in a side pane, on an M4 Pro.
 
-This needs macOS 14.6 or later. macOS asks permission on behalf of your terminal app the first time. If it's refused, mote only hears silence. You can change it in System Settings under Privacy & Security, Screen & System Audio Recording.
+It needs Rust 1.88 or later to build, and has only been tried on macOS. It looks best in truecolour on a dark background. Hold-for-menu needs a terminal that supports the kitty keyboard protocol.
 
-The terminal app also has to declare that it captures system audio. Rex does. Ghostty and iTerm don't seem to, so sound may not work there.
+<div align="center">
+<br>
 
-If your output device is also a microphone, as some USB headsets are, mote can't listen to it.
+*made for looking at, not for getting anything done*
 
-## Terminal
+[MIT](LICENSE)
 
-Needs truecolour and a font with braille characters. The hold menus also need a terminal that reports key releases (the kitty keyboard protocol), such as Rex. Trails fade towards black, so a dark background looks best.
+</div>
