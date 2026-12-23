@@ -1,13 +1,15 @@
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use clap::ValueEnum;
 
 use crate::{
     black_hole,
-    field::{Memory, Particle, Space},
+    canvas::Canvas,
+    field::{Memory, Particle, Space, step_lit, step_sound_drawn},
     history::History,
     incense,
     morph::Morph,
+    sound::Sound,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -304,6 +306,695 @@ impl Pattern {
             | Self::River
             | Self::Chladni
             | Self::Mandala => 1.0,
+        }
+    }
+
+    /// Hoisted per-pattern particle step loop with fused `(velocity, shimmer)` evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_particles(
+        self,
+        particles: &mut [Particle],
+        space: Space,
+        memory: &Memory,
+        dt: f32,
+        share: f32,
+        sound: Option<Sound>,
+        canvas: &mut Canvas,
+    ) {
+        if particles.is_empty() {
+            return;
+        }
+        let Space {
+            width,
+            height,
+            time,
+        } = space;
+        let inv_w = 1.0 / width;
+        let inv_h = 1.0 / height;
+        let Memory { history, morph, .. } = memory;
+
+        match self {
+            Self::Flow => {
+                let current = CurrentFrame::new(space, 90.0, 1.0);
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let (vx, vy) = current.eval(p.x, p.y);
+                    let pace = 9.0 + 7.0 * p.depth;
+                    (vx * pace, vy * pace, 1.0)
+                });
+            }
+            Self::Drift => {
+                let current = CurrentFrame::new(space, 140.0, 1.0);
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let (vx, vy) = current.eval(p.x, p.y);
+                    let pace = 1.0 + 3.0 * p.depth;
+                    let (sp, cp) = p.phase.sin_cos();
+                    (vx * pace + cp, vy * pace + sp, 1.0)
+                });
+            }
+            Self::Orbit => {
+                let w_turn = width * 0.06;
+                let h_turn = height * 0.06;
+                let t_arm = time * 0.15;
+                step_lit::<false, _>(particles, space, dt, share, sound, canvas, |p, visible| {
+                    let nx = p.x * inv_w - 0.5;
+                    let ny = p.y * inv_h - 0.5;
+                    let r = (nx * nx + ny * ny).sqrt();
+                    let inv_denom = 1.0 / (0.2 + r);
+                    let vx = -ny * w_turn * inv_denom;
+                    let vy = nx * h_turn * inv_denom;
+                    let shimmer = if visible {
+                        0.55 + 0.45 * (2.0 * ny.atan2(nx) + 11.0 * r - t_arm).sin()
+                    } else {
+                        0.0
+                    };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Waves => {
+                let rows = wave_rows(height);
+                let rows_over_h = rows * inv_h;
+                let row_h = height / rows;
+                let t1 = time * 0.5;
+                let t2 = -time * 0.3;
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let row = (p.y * rows_over_h).floor();
+                    let swell = (p.x * 0.045 + t1 + row).sin()
+                        + 0.6 * (p.x * 0.021 + t2 + row * 2.0).sin();
+                    let target = (row + 0.5) * row_h + swell * 5.0 + (p.depth - 0.5) * 8.0;
+                    (3.0 + 4.0 * p.depth, ((target - p.y) * 1.2).clamp(-6.0, 6.0), 1.0)
+                });
+            }
+            Self::Rain => {
+                let t_rain = time * 0.2;
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    ((t_rain + p.phase).sin(), 9.0 + 20.0 * p.depth, 1.0)
+                });
+            }
+            Self::Fireflies => {
+                let current = CurrentFrame::new(space, 140.0, 2.0);
+                const THREE_FRAC_PI_2: f32 = 3.0 * FRAC_PI_2;
+                step_lit::<false, _>(particles, space, dt, share, sound, canvas, |p, visible| {
+                    let sign = if p.phase < FRAC_PI_2 || p.phase > THREE_FRAC_PI_2 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    let heading = p.phase + time * (0.2 + 0.3 * p.depth) * sign;
+                    let (sh, ch) = heading.sin_cos();
+                    let (vx, vy) = current.eval(p.x, p.y);
+                    let shimmer = if visible {
+                        let pulse = (time * (0.5 + 0.6 * p.depth) + p.phase).sin();
+                        if pulse > 0.0 { pulse * pulse } else { 0.0 }
+                    } else {
+                        0.0
+                    };
+                    (vx + ch * 3.0, vy + sh * 3.0, shimmer)
+                });
+            }
+            Self::Ripples => {
+                let current = CurrentFrame::new(space, 140.0, 0.6);
+                let ripples = RipplesFrame::new(space);
+                step_lit::<false, _>(particles, space, dt, share, sound, canvas, |p, visible| {
+                    let (vx, vy) = current.eval(p.x, p.y);
+                    let shimmer = if visible { ripples.eval(p.x, p.y) } else { 0.0 };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Helix => {
+                let columns = helix_columns(width);
+                let cols_over_w = columns * inv_w;
+                let col_w = width / columns;
+                let radius = col_w * 0.32;
+                let t_helix = time * 0.3;
+                const Y_SCALE: f32 = TAU / 110.0;
+                step_lit::<false, _>(particles, space, dt, share, sound, canvas, |p, visible| {
+                    let column = (p.x * cols_over_w).floor();
+                    let strand = if p.phase < PI { 0.0 } else { PI };
+                    let (sin_a, cos_a) = (p.y * Y_SCALE + t_helix + strand).sin_cos();
+                    let target = (column + 0.5) * col_w + radius * sin_a + (p.depth - 0.5) * 6.0;
+                    let vx = ((target - p.x) * 1.5).clamp(-14.0, 14.0);
+                    let vy = -1.0 - 2.0 * p.depth;
+                    let shimmer = if visible { 0.6 + 0.4 * cos_a } else { 0.0 };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Borealis => {
+                let t_vel = time * 0.15;
+                let t_s1 = time * 0.12;
+                let t_s2 = -time * 0.2;
+                let t_ray = time * 0.25;
+                let inv_half_h = 2.0 * inv_h;
+                // sway in [-1.5, 1.5] => hem in [0.585*h, 0.855*h] => above in (0, 1) requires
+                // y in (0.085*h, 0.855*h).
+                let min_y = height * 0.0849;
+                let max_y = height * 0.8551;
+                step_lit::<false, _>(particles, space, dt, share, sound, canvas, |p, visible| {
+                    let vx = (t_vel + p.phase).sin();
+                    let vy = -4.0 - 7.0 * p.depth;
+                    let shimmer = if visible && p.y > min_y && p.y < max_y {
+                        let sway =
+                            (p.x * 0.035 + t_s1).sin() + 0.5 * (p.x * 0.08 + t_s2).sin();
+                        let hem = height * (0.72 + 0.09 * sway);
+                        let above = (hem - p.y) * inv_half_h;
+                        if above <= 0.0 || above >= 1.0 {
+                            0.0
+                        } else {
+                            let rays = 0.6 + 0.4 * (p.x * 0.16 + sway * 2.0 + t_ray).sin();
+                            (above * 12.0).min(1.0) * (1.0 - above) * rays
+                        }
+                    } else {
+                        0.0
+                    };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Breathe => {
+                let breath = 0.055 * (time * 0.45).cos();
+                let w_breath = width * breath;
+                let h_breath = height * breath;
+                let w_spin = width * 0.05;
+                let h_spin = height * 0.05;
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let nx = p.x * inv_w - 0.5;
+                    let ny = p.y * inv_h - 0.5;
+                    (
+                        (TAU * nx).sin() * w_breath - ny * w_spin,
+                        (TAU * ny).sin() * h_breath + nx * h_spin,
+                        1.0,
+                    )
+                });
+            }
+            Self::Lanterns => {
+                step_lit::<false, _>(particles, space, dt, share, sound, canvas, |p, visible| {
+                    let vx = 3.0 * (time * (0.3 + 0.3 * p.depth) + p.phase).sin();
+                    let vy = -3.0 - 6.0 * p.depth;
+                    let shimmer = if visible {
+                        let flicker = 0.85 + 0.15 * (time * (0.8 + p.depth) + p.phase).sin();
+                        (0.25 + 0.75 * (p.y * inv_h)) * flicker
+                    } else {
+                        0.0
+                    };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Waterfall => {
+                const INV_FALL: f32 = 1.0 / FALL_SPEED;
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let shimmer = if visible {
+                        let level = history.level(p.y * INV_FALL, p.x * inv_w);
+                        0.1 + 0.9 * level * level
+                    } else {
+                        0.0
+                    };
+                    (0.0, FALL_SPEED, shimmer)
+                });
+            }
+            Self::Halo => {
+                let current = CurrentFrame::new(space, 140.0, 0.4);
+                let half_w = width * 0.5;
+                let half_h = height * 0.5;
+                const INV_PI: f32 = 1.0 / PI;
+                const INV_FALL: f32 = 1.0 / FALL_SPEED;
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let (vx, vy) = current.eval(p.x, p.y);
+                    let shimmer = if visible {
+                        let dx = p.x - half_w;
+                        let dy = p.y - half_h;
+                        let pitch = dx.abs().atan2(dy) * INV_PI;
+                        let dist = (dx * dx + dy * dy).sqrt();
+                        let level = history.level(dist * INV_FALL, pitch);
+                        0.1 + 0.9 * level * level
+                    } else {
+                        0.0
+                    };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Ridges => {
+                let ridges = RidgesFrame::new(space, history);
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let r_raw = (p.y * ridges.rows_over_h) as usize;
+                    let across = p.x * inv_w;
+                    let (level, base) = ridges.eval_row(r_raw, p.y, across, history);
+                    let peak = level * (RIDGE_SPACING - 4.0);
+                    let target = base - peak + (p.depth - 0.5) * 1.5;
+                    let vy = ((target - p.y) * 3.0).clamp(-12.0, 12.0);
+                    let shimmer = if visible { 0.3 + 0.7 * level } else { 0.0 };
+                    (1.0, vy, shimmer)
+                });
+            }
+            Self::Reeds => {
+                let reeds = ReedsFrame::new(history, width);
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let vy = -2.0 - 4.0 * p.depth;
+                    let shimmer = if visible {
+                        let up = 1.0 - p.y * inv_h;
+                        if up >= reeds.max_tip {
+                            0.0
+                        } else {
+                            let tip = 0.06 + 0.8 * reeds.sample(p.x);
+                            if up >= tip {
+                                0.0
+                            } else {
+                                let inside = ((tip - up) * 12.5).min(1.0);
+                                inside * (0.25 + 0.75 * up / tip)
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
+                    (0.0, vy, shimmer)
+                });
+            }
+            Self::Eddies => {
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let (vx, vy) = morph.eddies(p.x, p.y, space);
+                    let pace = 8.0 + 6.0 * p.depth;
+                    (vx * pace, vy * pace, 1.0)
+                });
+            }
+            Self::River => {
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let (vx, vy) = morph.meander(p.x, p.y, space);
+                    (vx * 8.0, vy * 8.0 + 11.0, 1.0)
+                });
+            }
+            Self::Chladni => {
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let (vx, vy) = sand_drift_fast(morph.to_still_line(p.x, p.y, space));
+                    (vx, vy, 1.0)
+                });
+            }
+            Self::Mandala => {
+                step_lit::<true, _>(particles, space, dt, share, sound, canvas, |p, _| {
+                    let (vx, vy) = sand_drift_fast(morph.to_still_rosette(p.x, p.y, space));
+                    (vx, vy, 1.0)
+                });
+            }
+            Self::BlackHole => {
+                let soon_space = Space {
+                    time: space.time + LOOK_AHEAD_SECS,
+                    ..space
+                };
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let now = black_hole::place(p, space);
+                    let soon = black_hole::place(p, soon_space);
+                    let (vx, vy) = glide_from(p, now, soon);
+                    let shimmer = if visible {
+                        black_hole::light(p, space, history) * arrival_fast(p, now)
+                    } else {
+                        0.0
+                    };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Incense => {
+                let soon_space = Space {
+                    time: space.time + LOOK_AHEAD_SECS,
+                    ..space
+                };
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let now = incense::place(p, space);
+                    let soon = incense::place(p, soon_space);
+                    let (vx, vy) = glide_from(p, now, soon);
+                    let shimmer = if visible {
+                        incense::light(p, space, history) * arrival_fast(p, now)
+                    } else {
+                        0.0
+                    };
+                    (vx, vy, shimmer)
+                });
+            }
+            Self::Harmonograph => {
+                let half_w = width * 0.5;
+                let half_h = height * 0.5;
+                let w_47 = width * 0.47;
+                let h_47 = height * 0.47;
+                let t_now = time * 0.03;
+                let t_soon = (time + LOOK_AHEAD_SECS) * 0.03;
+                step_lit::<false, _>(particles, space, dt, share, sound, canvas, |p, visible| {
+                    let strand = (p.depth * 6.0).floor();
+                    let size = 1.0 - 0.05 * strand;
+                    let sx = w_47 * size;
+                    let sy = h_47 * size;
+                    let (ax0, ay0) = morph.pendulums(p.phase + t_now);
+                    let (ax1, ay1) = morph.pendulums(p.phase + t_soon);
+                    let now = (half_w + sx * ax0, half_h + sy * ay0);
+                    let soon = (half_w + sx * ax1, half_h + sy * ay1);
+                    let (vx, vy) = glide_from(p, now, soon);
+                    let shimmer = if visible { arrival_fast(p, now) } else { 0.0 };
+                    (vx, vy, shimmer)
+                });
+            }
+        }
+    }
+}
+
+const LOOK_AHEAD_SECS: f32 = 0.03;
+const INV_LOOK_AHEAD_SECS: f32 = 1.0 / LOOK_AHEAD_SECS;
+
+#[inline(always)]
+fn sand_drift_fast((dx, dy): (f32, f32)) -> (f32, f32) {
+    let pace = 7.0 / (7.0 + (dx * dx + dy * dy).sqrt());
+    (dx * pace, dy * pace)
+}
+
+#[inline(always)]
+fn glide_from(particle: &Particle, now: (f32, f32), soon: (f32, f32)) -> (f32, f32) {
+    const TOP_SPEED: f32 = 35.0;
+    let vx = (soon.0 - now.0) * INV_LOOK_AHEAD_SECS + (now.0 - particle.x) * 4.0;
+    let vy = (soon.1 - now.1) * INV_LOOK_AHEAD_SECS + (now.1 - particle.y) * 4.0;
+    let speed = (vx * vx + vy * vy).sqrt().max(0.01);
+    let pace = (TOP_SPEED / speed).min(1.0);
+    (vx * pace, vy * pace)
+}
+
+#[inline(always)]
+fn arrival_fast(particle: &Particle, place: (f32, f32)) -> f32 {
+    let dx = place.0 - particle.x;
+    let dy = place.1 - particle.y;
+    let d2 = dx * dx + dy * dy;
+    if d2 <= 4.0 {
+        1.0
+    } else {
+        (-(d2.sqrt() - 2.0) * (1.0 / 1.2)).exp()
+    }
+}
+
+const MAX_CURRENT_HARMONIC: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+struct CurrentWave {
+    abs_m: usize,
+    abs_n: usize,
+    cos_phi: f32,
+    s_phi_m: f32,
+    s_phi_n: f32,
+    c_phi_mn: f32,
+    ax: f32,
+    ay: f32,
+    kx_tau: f32,
+    ky_tau: f32,
+    phi: f32,
+}
+
+struct CurrentFrame {
+    waves: [CurrentWave; 4],
+    inv_w_tau: f32,
+    inv_h_tau: f32,
+    max_m: usize,
+    max_n: usize,
+    use_harmonics: bool,
+}
+
+impl CurrentFrame {
+    fn new(space: Space, wavelength: f32, scale: f32) -> Self {
+        const WAVES: [(f32, f32, f32); 4] = [
+            (0.96, 0.28, 0.11),
+            (-0.59, 1.16, -0.08),
+            (0.43, -0.43, 0.05),
+            (0.08, 0.79, 0.07),
+        ];
+        let mut waves = [CurrentWave::default(); 4];
+        let mut max_m = 0usize;
+        let mut max_n = 0usize;
+        let inv_w = 1.0 / space.width;
+        let inv_h = 1.0 / space.height;
+
+        for (i, (across, down, drift)) in WAVES.into_iter().enumerate() {
+            let across = (across * space.width / wavelength).round();
+            let down = (down * space.height / wavelength).round();
+            let (kx, ky) = (across * inv_w, down * inv_h);
+            let length = kx.hypot(ky);
+            if length == 0.0 {
+                continue;
+            }
+            let abs_m = across.abs() as usize;
+            let abs_n = down.abs() as usize;
+            max_m = max_m.max(abs_m);
+            max_n = max_n.max(abs_n);
+            let phi = space.time * drift * TAU;
+            let (sin_phi, cos_phi) = phi.sin_cos();
+            let sign_m = if across < 0.0 { -1.0 } else { 1.0 };
+            let sign_n = if down < 0.0 { -1.0 } else { 1.0 };
+            let coeff = 0.7 * scale / length;
+            waves[i] = CurrentWave {
+                abs_m,
+                abs_n,
+                cos_phi,
+                s_phi_m: sign_m * sin_phi,
+                s_phi_n: sign_n * sin_phi,
+                c_phi_mn: sign_m * sign_n * cos_phi,
+                ax: ky * coeff,
+                ay: -kx * coeff,
+                kx_tau: kx * TAU,
+                ky_tau: ky * TAU,
+                phi,
+            };
+        }
+
+        Self {
+            waves,
+            inv_w_tau: TAU * inv_w,
+            inv_h_tau: TAU * inv_h,
+            max_m,
+            max_n,
+            use_harmonics: max_m <= MAX_CURRENT_HARMONIC && max_n <= MAX_CURRENT_HARMONIC,
+        }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.use_harmonics {
+            let mut cx = [0.0f32; MAX_CURRENT_HARMONIC + 1];
+            let mut sx = [0.0f32; MAX_CURRENT_HARMONIC + 1];
+            cx[0] = 1.0;
+            if self.max_m >= 1 {
+                let (s1, c1) = (x * self.inv_w_tau).sin_cos();
+                cx[1] = c1;
+                sx[1] = s1;
+                let mut k = 2;
+                while k <= self.max_m {
+                    cx[k] = cx[k - 1] * c1 - sx[k - 1] * s1;
+                    sx[k] = sx[k - 1] * c1 + cx[k - 1] * s1;
+                    k += 1;
+                }
+            }
+
+            let mut cy = [0.0f32; MAX_CURRENT_HARMONIC + 1];
+            let mut sy = [0.0f32; MAX_CURRENT_HARMONIC + 1];
+            cy[0] = 1.0;
+            if self.max_n >= 1 {
+                let (s1, c1) = (y * self.inv_h_tau).sin_cos();
+                cy[1] = c1;
+                sy[1] = s1;
+                let mut k = 2;
+                while k <= self.max_n {
+                    cy[k] = cy[k - 1] * c1 - sy[k - 1] * s1;
+                    sy[k] = sy[k - 1] * c1 + cy[k - 1] * s1;
+                    k += 1;
+                }
+            }
+
+            let mut fx = 0.0f32;
+            let mut fy = 0.0f32;
+            for w in &self.waves {
+                let cm = cx[w.abs_m];
+                let sm = sx[w.abs_m];
+                let cn = cy[w.abs_n];
+                let sn = sy[w.abs_n];
+                let wave =
+                    cm * (cn * w.cos_phi - sn * w.s_phi_n) - sm * (cn * w.s_phi_m + sn * w.c_phi_mn);
+                fx += w.ax * wave;
+                fy += w.ay * wave;
+            }
+            (fx, fy)
+        } else {
+            let mut fx = 0.0f32;
+            let mut fy = 0.0f32;
+            for w in &self.waves {
+                if w.ax != 0.0 || w.ay != 0.0 {
+                    let wave = (x * w.kx_tau + y * w.ky_tau + w.phi).cos();
+                    fx += w.ax * wave;
+                    fy += w.ay * wave;
+                }
+            }
+            (fx, fy)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RippleDrop {
+    x: f32,
+    y: f32,
+    radius: f32,
+    fade: f32,
+    r_min_sq: f32,
+    r_max_sq: f32,
+}
+
+struct RipplesFrame {
+    drops: [RippleDrop; 12],
+    count: usize,
+}
+
+impl RipplesFrame {
+    fn new(space: Space) -> Self {
+        const LIFE_SECS: f32 = 10.0;
+        const RING_SPEED: f32 = 9.0;
+        const DOTS_PER_DROP: f32 = 6000.0;
+        const BAND: f32 = 16.0;
+
+        let total = (space.width * space.height / DOTS_PER_DROP).clamp(2.0, 12.0) as usize;
+        let mut drops = [RippleDrop::default(); 12];
+        let mut count = 0usize;
+        let base_turns = space.time / LIFE_SECS;
+        let inv_total = 1.0 / total as f32;
+
+        for drop in 0..total {
+            let turns = base_turns + drop as f32 * inv_total;
+            let age = turns.fract();
+            let fade = (1.0 - age).sqrt();
+            if fade <= 1e-6 {
+                continue;
+            }
+            let seed = turns.floor() * 12.0 + drop as f32;
+            let x = (seed * 0.618_034).fract() * space.width;
+            let y = (seed * 0.754_878).fract() * space.height;
+            let radius = age * (LIFE_SECS * RING_SPEED);
+            let r_min = (radius - BAND).max(0.0);
+            let r_max = radius + BAND;
+            drops[count] = RippleDrop {
+                x,
+                y,
+                radius,
+                fade,
+                r_min_sq: r_min * r_min,
+                r_max_sq: r_max * r_max,
+            };
+            count += 1;
+        }
+        Self { drops, count }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: f32, y: f32) -> f32 {
+        let mut light = 0.0f32;
+        for drop in &self.drops[..self.count] {
+            let dx = x - drop.x;
+            let dy = y - drop.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 >= drop.r_min_sq && d2 <= drop.r_max_sq {
+                let from_ring = d2.sqrt() - drop.radius;
+                light += (-(from_ring * from_ring) * 0.0625).exp() * drop.fade;
+                if light >= 0.95 {
+                    return 1.0;
+                }
+            }
+        }
+        (0.05 + light).min(1.0)
+    }
+}
+
+const HISTORY_BANDS: usize = 24;
+const MAX_HISTORY_BAND_F: f32 = (HISTORY_BANDS - 1) as f32;
+
+#[inline(always)]
+fn sample_history_bands(history: &History, age: f32) -> [f32; HISTORY_BANDS] {
+    std::array::from_fn(|i| {
+        let mut p = i as f32 / MAX_HISTORY_BAND_F;
+        if i > 0 && i < HISTORY_BANDS - 1 && (p * MAX_HISTORY_BAND_F) < (i as f32) {
+            p = p.next_up();
+        }
+        history.level(age, p)
+    })
+}
+
+#[inline(always)]
+fn interp_bands(bands: &[f32; HISTORY_BANDS], pos: f32) -> f32 {
+    let band = (pos as usize).min(HISTORY_BANDS - 2);
+    let mix = pos - band as f32;
+    bands[band] + (bands[band + 1] - bands[band]) * mix
+}
+
+struct ReedsFrame {
+    bands: [f32; HISTORY_BANDS],
+    x_to_band: f32,
+    max_tip: f32,
+}
+
+impl ReedsFrame {
+    fn new(history: &History, width: f32) -> Self {
+        let bands = sample_history_bands(history, 0.0);
+        let max_level = bands.iter().copied().fold(0.0f32, f32::max);
+        Self {
+            bands,
+            x_to_band: (HISTORY_BANDS - 1) as f32 / width,
+            max_tip: 0.06 + 0.8 * max_level,
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&self, x: f32) -> f32 {
+        let pos = (x * self.x_to_band).clamp(0.0, (HISTORY_BANDS - 1) as f32);
+        interp_bands(&self.bands, pos)
+    }
+}
+
+const MAX_RIDGE_ROWS: usize = 32;
+
+struct RidgesFrame {
+    rows: f32,
+    rows_usize: usize,
+    rows_over_h: f32,
+    row_h: f32,
+    row_base: [f32; MAX_RIDGE_ROWS],
+    row_bands: [[f32; HISTORY_BANDS]; MAX_RIDGE_ROWS],
+    cached: bool,
+}
+
+impl RidgesFrame {
+    fn new(space: Space, history: &History) -> Self {
+        const ROW_DELAY_SECS: f32 = 0.6;
+        let rows = ridge_rows(space.height);
+        let rows_usize = rows as usize;
+        let row_h = space.height / rows;
+        let cached = rows_usize <= MAX_RIDGE_ROWS;
+        let mut row_bands = [[0.0f32; HISTORY_BANDS]; MAX_RIDGE_ROWS];
+        let mut row_base = [0.0f32; MAX_RIDGE_ROWS];
+        if cached {
+            for r in 0..rows_usize {
+                let rows_behind = rows - 1.0 - r as f32;
+                row_bands[r] = sample_history_bands(history, rows_behind * ROW_DELAY_SECS);
+                row_base[r] = (r as f32 + 1.0) * row_h - 2.0;
+            }
+        }
+        Self {
+            rows,
+            rows_usize,
+            rows_over_h: rows / space.height,
+            row_h,
+            row_base,
+            row_bands,
+            cached,
+        }
+    }
+
+    #[inline(always)]
+    fn eval_row(&self, r_raw: usize, y: f32, across: f32, history: &History) -> (f32, f32) {
+        const ROW_DELAY_SECS: f32 = 0.6;
+        let taper = (across * PI).sin();
+        if self.cached {
+            let r = r_raw.min(self.rows_usize - 1);
+            let pos = across.clamp(0.0, 1.0) * MAX_HISTORY_BAND_F;
+            let h = interp_bands(&self.row_bands[r], pos);
+            (taper * h, self.row_base[r])
+        } else {
+            let row_f = (y * self.rows_over_h).floor();
+            let rows_behind = self.rows - 1.0 - row_f;
+            let h = history.level(rows_behind * ROW_DELAY_SECS, across);
+            (taper * h, (row_f + 1.0) * self.row_h - 2.0)
         }
     }
 }

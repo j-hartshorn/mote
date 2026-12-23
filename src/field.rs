@@ -11,6 +11,7 @@ use crate::{
 
 const FADE_SECS: f32 = 2.5;
 const RANK_FADE: f32 = 0.15;
+const INV_TAU: f32 = 1.0 / TAU;
 
 pub struct Particle {
     pub x: f32,
@@ -35,12 +36,8 @@ impl Particle {
         }
     }
 
-    fn fade(&self) -> f32 {
-        let edge = self.age.min(self.lifespan - self.age);
-        (edge / FADE_SECS).clamp(0.0, 1.0)
-    }
-
     /// Fades out the highest ranked particles, so that about `share` of them can be seen.
+    #[cfg(test)]
     fn presence(&self, share: f32) -> f32 {
         ((share * (1.0 + RANK_FADE) - self.rank) / RANK_FADE).clamp(0.0, 1.0)
     }
@@ -115,33 +112,15 @@ impl Field {
         let quietest = pattern.quietest_share();
         let share = quietest + (1.0 - quietest) * self.memory.swell.level();
 
-        for particle in &mut self.particles {
-            particle.age += dt;
-            if particle.age >= particle.lifespan {
-                *particle = Particle::spawn(space);
-            }
-
-            let (vx, vy) = pattern.velocity(particle, space, &self.memory);
-            let shimmer = pattern.shimmer(particle, space, &self.memory);
-            let (light, tone) = if pattern.draws_sound() {
-                (shimmer, shimmer)
-            } else {
-                let sparkle =
-                    sound.map_or(1.0, |sound| twinkle(particle, sound.levels, space.time));
-                let light = (0.5 + 0.5 * particle.depth) * shimmer * sparkle;
-                (light, tone(particle, space))
-            };
-            let glow = particle.fade() * particle.presence(share) * light;
-
-            let (dx, dy) = (vx * dt, vy * dt);
-            let plots = dx.abs().max(dy.abs()).ceil().max(1.0);
-            for plot in 1..=plots as usize {
-                let along = plot as f32 / plots;
-                canvas.deposit(particle.x + dx * along, particle.y + dy * along, glow, tone);
-            }
-            particle.x = (particle.x + dx).rem_euclid(space.width);
-            particle.y = (particle.y + dy).rem_euclid(space.height);
-        }
+        pattern.step_particles(
+            &mut self.particles,
+            space,
+            &self.memory,
+            dt,
+            share,
+            sound,
+            canvas,
+        );
     }
 
     #[cfg(test)]
@@ -162,16 +141,229 @@ impl Field {
     }
 }
 
-/// Each particle listens to its own pitch and glints at its own pace while that pitch is heard.
-fn twinkle(particle: &Particle, levels: Levels, time: f32) -> f32 {
-    let glint = 0.7 + 0.3 * (time * (1.0 + 2.0 * particle.depth) + particle.phase).sin();
-    0.3 + 0.7 * levels.at(particle.phase / TAU) * glint
+#[inline(always)]
+fn wrap(v: f32, limit: f32) -> f32 {
+    if v >= 0.0 && v < limit {
+        v
+    } else {
+        let wrapped = if v < 0.0 { v + limit } else { v - limit };
+        if wrapped >= 0.0 && wrapped < limit {
+            wrapped
+        } else {
+            v.rem_euclid(limit)
+        }
+    }
 }
 
-fn tone(particle: &Particle, space: Space) -> f32 {
-    let sweep =
-        particle.x / space.width * 2.0 + particle.y / space.height * 3.0 + space.time * 0.06;
-    0.5 + 0.35 * sweep.sin() + 0.3 * (particle.depth - 0.5)
+#[inline(always)]
+fn deposit_segment(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    glow: f32,
+    tone: f32,
+) {
+    let max_d = dx.abs().max(dy.abs());
+    if max_d <= 1.0 {
+        canvas.deposit(x + dx, y + dy, glow, tone);
+    } else {
+        let plots = max_d.ceil();
+        let count = plots as usize;
+        for plot in 1..=count {
+            let along = plot as f32 / plots;
+            canvas.deposit(x + dx * along, y + dy * along, glow, tone);
+        }
+    }
+}
+
+/// Monomorphized particle loop for `draws_sound()` patterns (`share == 1.0`, `light = tone = shimmer`).
+#[inline(always)]
+pub(crate) fn step_sound_drawn<F>(
+    particles: &mut [Particle],
+    space: Space,
+    dt: f32,
+    canvas: &mut Canvas,
+    mut eval: F,
+) where
+    F: FnMut(&Particle, bool) -> (f32, f32, f32),
+{
+    let width = space.width;
+    let height = space.height;
+    for particle in particles {
+        particle.age += dt;
+        if particle.age >= particle.lifespan {
+            *particle = Particle::spawn(space);
+            let (vx, vy, _) = eval(particle, false);
+            particle.x = wrap(particle.x + vx * dt, width);
+            particle.y = wrap(particle.y + vy * dt, height);
+            continue;
+        }
+        let edge = particle.age.min(particle.lifespan - particle.age);
+        let fade = if edge >= FADE_SECS {
+            1.0
+        } else {
+            edge / FADE_SECS
+        };
+        let (vx, vy, shimmer) = eval(particle, true);
+        let dx = vx * dt;
+        let dy = vy * dt;
+        let glow = fade * shimmer;
+        if glow > 0.0 {
+            deposit_segment(canvas, particle.x, particle.y, dx, dy, glow, shimmer);
+        }
+        particle.x = wrap(particle.x + dx, width);
+        particle.y = wrap(particle.y + dy, height);
+    }
+}
+
+/// Monomorphized particle loop for non-`draws_sound()` patterns.
+#[inline(always)]
+pub(crate) fn step_lit<const CONST_SHIMMER: bool, F>(
+    particles: &mut [Particle],
+    space: Space,
+    dt: f32,
+    share: f32,
+    sound: Option<Sound>,
+    canvas: &mut Canvas,
+    eval: F,
+) where
+    F: FnMut(&Particle, bool) -> (f32, f32, f32),
+{
+    match (sound, share < 1.0) {
+        (None, false) => step_lit_inner::<CONST_SHIMMER, false, false, F>(
+            particles,
+            space,
+            dt,
+            share,
+            Levels::default(),
+            canvas,
+            eval,
+        ),
+        (None, true) => step_lit_inner::<CONST_SHIMMER, false, true, F>(
+            particles,
+            space,
+            dt,
+            share,
+            Levels::default(),
+            canvas,
+            eval,
+        ),
+        (Some(sound), false) => step_lit_inner::<CONST_SHIMMER, true, false, F>(
+            particles,
+            space,
+            dt,
+            share,
+            sound.levels,
+            canvas,
+            eval,
+        ),
+        (Some(sound), true) => step_lit_inner::<CONST_SHIMMER, true, true, F>(
+            particles,
+            space,
+            dt,
+            share,
+            sound.levels,
+            canvas,
+            eval,
+        ),
+    }
+}
+
+#[inline(always)]
+fn step_lit_inner<const CONST_SHIMMER: bool, const HAS_SOUND: bool, const HAS_PRESENCE: bool, F>(
+    particles: &mut [Particle],
+    space: Space,
+    dt: f32,
+    share: f32,
+    levels: Levels,
+    canvas: &mut Canvas,
+    mut eval: F,
+) where
+    F: FnMut(&Particle, bool) -> (f32, f32, f32),
+{
+    let width = space.width;
+    let height = space.height;
+    let time = space.time;
+    let share_limit = share * (1.0 + RANK_FADE);
+    let tone_kx = 2.0 / width;
+    let tone_ky = 3.0 / height;
+    let tone_t = time * 0.06;
+
+    for particle in particles {
+        particle.age += dt;
+        if particle.age >= particle.lifespan {
+            *particle = Particle::spawn(space);
+            let (vx, vy, _) = eval(particle, false);
+            particle.x = wrap(particle.x + vx * dt, width);
+            particle.y = wrap(particle.y + vy * dt, height);
+            continue;
+        }
+
+        let presence = if HAS_PRESENCE {
+            let p_num = share_limit - particle.rank;
+            if p_num <= 0.0 {
+                let (vx, vy, _) = eval(particle, false);
+                particle.x = wrap(particle.x + vx * dt, width);
+                particle.y = wrap(particle.y + vy * dt, height);
+                continue;
+            }
+            if p_num >= RANK_FADE {
+                1.0
+            } else {
+                p_num / RANK_FADE
+            }
+        } else {
+            1.0
+        };
+
+        let edge = particle.age.min(particle.lifespan - particle.age);
+        let fade = if edge >= FADE_SECS {
+            1.0
+        } else {
+            edge / FADE_SECS
+        };
+
+        let (vx, vy, shimmer) = eval(particle, true);
+        let dx = vx * dt;
+        let dy = vy * dt;
+
+        let light = if CONST_SHIMMER {
+            let base = 0.5 + 0.5 * particle.depth;
+            if HAS_SOUND {
+                base * twinkle_fast(particle, levels, time)
+            } else {
+                base
+            }
+        } else if shimmer > 0.0 {
+            let base = (0.5 + 0.5 * particle.depth) * shimmer;
+            if HAS_SOUND {
+                base * twinkle_fast(particle, levels, time)
+            } else {
+                base
+            }
+        } else {
+            0.0
+        };
+
+        let glow = fade * presence * light;
+        if glow > 0.0 {
+            let sweep = particle.x * tone_kx + particle.y * tone_ky + tone_t;
+            let tone = 0.5 + 0.35 * sweep.sin() + 0.3 * (particle.depth - 0.5);
+            deposit_segment(canvas, particle.x, particle.y, dx, dy, glow, tone);
+        }
+
+        particle.x = wrap(particle.x + dx, width);
+        particle.y = wrap(particle.y + dy, height);
+    }
+}
+
+/// Each particle listens to its own pitch and glints at its own pace while that pitch is heard.
+#[inline(always)]
+fn twinkle_fast(particle: &Particle, levels: Levels, time: f32) -> f32 {
+    let glint = 0.7 + 0.3 * (time * (1.0 + 2.0 * particle.depth) + particle.phase).sin();
+    0.3 + 0.7 * levels.at(particle.phase * INV_TAU) * glint
 }
 
 #[cfg(test)]
