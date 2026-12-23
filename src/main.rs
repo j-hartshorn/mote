@@ -2,6 +2,7 @@ mod black_hole;
 mod canvas;
 mod field;
 mod history;
+mod incense;
 mod menu;
 mod morph;
 mod palette;
@@ -409,7 +410,7 @@ mod tests {
     fn patterns_cycle_both_ways() {
         let mut app = app();
         press(&mut app, KeyCode::Char('P'));
-        assert_eq!(app.pattern, Pattern::Harmonograph);
+        assert_eq!(app.pattern, Pattern::Incense);
         press(&mut app, KeyCode::Char('p'));
         assert_eq!(app.pattern, Pattern::Flow);
     }
@@ -469,7 +470,7 @@ mod tests {
         let mut app = app();
         hold_for(&mut app, KeyCode::Char('P'), Duration::ZERO);
         release(&mut app, KeyCode::Char('p'));
-        assert_eq!(app.pattern, Pattern::Harmonograph);
+        assert_eq!(app.pattern, Pattern::Incense);
         assert!(app.hold.is_none());
     }
 

@@ -6,6 +6,7 @@ use crate::{
     black_hole,
     field::{Memory, Particle, Space},
     history::History,
+    incense,
     morph::Morph,
 };
 
@@ -53,6 +54,8 @@ pub enum Pattern {
     Mandala,
     /// A looping curve drawn by swinging pendulums
     Harmonograph,
+    /// A thread of smoke that rises, then rolls over into curls
+    Incense,
 }
 
 impl Pattern {
@@ -79,6 +82,7 @@ impl Pattern {
             Self::BlackHole => 0.7,
             Self::Mandala => 0.5,
             Self::Harmonograph => 0.6,
+            Self::Incense => 0.9,
         }
     }
 
@@ -106,6 +110,7 @@ impl Pattern {
             Self::BlackHole => 4.0,
             Self::Mandala => 3.0,
             Self::Harmonograph => 2.0,
+            Self::Incense => 3.0,
         }
     }
 
@@ -122,7 +127,12 @@ impl Pattern {
     pub fn draws_sound(self) -> bool {
         matches!(
             self,
-            Self::Waterfall | Self::Halo | Self::Ridges | Self::Reeds | Self::BlackHole
+            Self::Waterfall
+                | Self::Halo
+                | Self::Ridges
+                | Self::Reeds
+                | Self::BlackHole
+                | Self::Incense
         )
     }
 
@@ -221,6 +231,7 @@ impl Pattern {
             Self::Chladni => sand_drift(morph.to_still_line(x, y, space)),
             Self::Mandala => sand_drift(morph.to_still_rosette(x, y, space)),
             Self::BlackHole => glide(particle, space, |space| black_hole::place(particle, space)),
+            Self::Incense => glide(particle, space, |space| incense::place(particle, space)),
             Self::Harmonograph => glide(particle, space, |space| on_curve(particle, space, morph)),
         }
     }
@@ -250,6 +261,10 @@ impl Pattern {
             Self::BlackHole => {
                 black_hole::light(particle, space, history)
                     * arrival(particle, black_hole::place(particle, space))
+            }
+            Self::Incense => {
+                incense::light(particle, space, history)
+                    * arrival(particle, incense::place(particle, space))
             }
             Self::Harmonograph => arrival(particle, on_curve(particle, space, morph)),
             Self::Helix => 0.6 + 0.4 * helix_angle(particle, time).cos(),
@@ -335,7 +350,7 @@ fn glide(particle: &Particle, space: Space, place: impl Fn(Space) -> (f32, f32))
 /// Keeps particles dark until they're nearly where they belong.
 fn arrival(particle: &Particle, place: (f32, f32)) -> f32 {
     let away = (place.0 - particle.x).hypot(place.1 - particle.y);
-    (-(away - 5.0).max(0.0) / 3.0).exp()
+    (-(away - 2.0).max(0.0) / 1.2).exp()
 }
 
 fn on_curve(particle: &Particle, space: Space, morph: &Morph) -> (f32, f32) {
@@ -451,6 +466,7 @@ mod tests {
                     | Pattern::BlackHole
                     | Pattern::Mandala
                     | Pattern::Harmonograph
+                    | Pattern::Incense
             ) {
                 continue;
             }

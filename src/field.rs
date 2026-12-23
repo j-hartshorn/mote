@@ -23,7 +23,7 @@ pub struct Particle {
 }
 
 impl Particle {
-    fn spawn(space: Space) -> Self {
+    pub fn spawn(space: Space) -> Self {
         Self {
             x: fastrand::f32() * space.width,
             y: fastrand::f32() * space.height,
