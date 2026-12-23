@@ -1,0 +1,252 @@
+use std::{
+    f32::consts::{SQRT_2, TAU},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+};
+
+use anyhow::{Context, Result, ensure};
+use cpal::{
+    DeviceId, Stream,
+    traits::{DeviceTrait, HostTrait, StreamTrait},
+};
+
+const BANDS: usize = 8;
+
+/// How loud each octave is right now, from 0 to 1, relative to its own last few seconds.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Levels([f32; BANDS]);
+
+impl Levels {
+    /// Spreads the bands across 0 to 1, lowest first, blending between neighbours.
+    pub fn at(self, position: f32) -> f32 {
+        let position = position.clamp(0.0, 1.0) * (BANDS - 1) as f32;
+        let band = (position as usize).min(BANDS - 2);
+        let mix = position - band as f32;
+        self.0[band] + (self.0[band + 1] - self.0[band]) * mix
+    }
+}
+
+/// Listens to whatever the default output device is playing.
+pub struct Listener {
+    _stream: Stream,
+    device: DeviceId,
+    failed: Arc<AtomicBool>,
+    levels: Arc<[AtomicU32; BANDS]>,
+}
+
+impl Listener {
+    pub fn open() -> Result<Self> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .context("no output device")?;
+        // cpal only taps the output of devices that have no input of their own.
+        ensure!(
+            !device.supports_input(),
+            "output device is also a microphone, can't listen to it"
+        );
+        let config = device.default_output_config()?.config();
+        let channels = usize::from(config.channels);
+        let failed = Arc::new(AtomicBool::new(false));
+        let levels: Arc<[AtomicU32; BANDS]> = Arc::default();
+
+        let mut analyser = Analyser::new(config.sample_rate as f32);
+        let stream = device.build_input_stream::<f32, _, _>(
+            config,
+            {
+                let levels = levels.clone();
+                move |samples, _| {
+                    for frame in samples.chunks_exact(channels) {
+                        analyser.push(frame.iter().sum::<f32>() / channels as f32);
+                    }
+                    for (shared, level) in levels.iter().zip(analyser.levels().0) {
+                        shared.store(level.to_bits(), Ordering::Relaxed);
+                    }
+                }
+            },
+            {
+                let failed = failed.clone();
+                move |_| failed.store(true, Ordering::Relaxed)
+            },
+            None,
+        )?;
+        stream.play()?;
+
+        Ok(Self {
+            _stream: stream,
+            device: device.id()?,
+            failed,
+            levels,
+        })
+    }
+
+    pub fn levels(&self) -> Levels {
+        Levels(std::array::from_fn(|band| {
+            f32::from_bits(self.levels[band].load(Ordering::Relaxed))
+        }))
+    }
+
+    /// True once the stream has failed or the user has switched output device.
+    pub fn is_stale(&self) -> bool {
+        let current = cpal::default_host()
+            .default_output_device()
+            .and_then(|device| device.id().ok());
+        self.failed.load(Ordering::Relaxed) || current.as_ref() != Some(&self.device)
+    }
+}
+
+const LOWEST_BAND_HZ: f32 = 60.0;
+const ATTACK_SECS: f32 = 0.35;
+const RELEASE_SECS: f32 = 0.7;
+const PEAK_SECS: f32 = 12.0;
+const QUIETEST_PEAK: f32 = 0.0005;
+
+/// Splits sound into octaves and follows each one's loudness, slowly enough to look calm.
+struct Analyser {
+    bands: [Band; BANDS],
+    attack: f32,
+    release: f32,
+    peak_release: f32,
+}
+
+struct Band {
+    filter: BandPass,
+    envelope: f32,
+    peak: f32,
+}
+
+impl Analyser {
+    fn new(sample_rate: f32) -> Self {
+        let rate = |secs: f32| 1.0 - (-1.0 / (secs * sample_rate)).exp();
+        Self {
+            bands: std::array::from_fn(|octave| Band {
+                filter: BandPass::new(LOWEST_BAND_HZ * (1 << octave) as f32, sample_rate),
+                envelope: 0.0,
+                peak: QUIETEST_PEAK,
+            }),
+            attack: rate(ATTACK_SECS),
+            release: rate(RELEASE_SECS),
+            peak_release: rate(PEAK_SECS),
+        }
+    }
+
+    fn push(&mut self, sample: f32) {
+        for band in &mut self.bands {
+            let loudness = band.filter.push(sample).abs();
+            let rate = if loudness > band.envelope {
+                self.attack
+            } else {
+                self.release
+            };
+            band.envelope += (loudness - band.envelope) * rate;
+            band.peak += (QUIETEST_PEAK - band.peak) * self.peak_release;
+            band.peak = band.peak.max(band.envelope);
+        }
+    }
+
+    // Mastered music sits near its peak, so a steep power spreads the levels out.
+    fn levels(&self) -> Levels {
+        Levels(std::array::from_fn(|band| {
+            let Band { envelope, peak, .. } = self.bands[band];
+            (envelope / peak).powi(5)
+        }))
+    }
+}
+
+/// A one octave wide biquad, from the Audio EQ Cookbook.
+struct BandPass {
+    gain: f32,
+    feedback: [f32; 2],
+    state: [f32; 2],
+}
+
+impl BandPass {
+    fn new(centre_hz: f32, sample_rate: f32) -> Self {
+        let (sin, cos) = (TAU * centre_hz / sample_rate).sin_cos();
+        let alpha = sin / (2.0 * SQRT_2);
+        let scale = 1.0 / (1.0 + alpha);
+        Self {
+            gain: alpha * scale,
+            feedback: [-2.0 * cos * scale, (1.0 - alpha) * scale],
+            state: [0.0; 2],
+        }
+    }
+
+    fn push(&mut self, sample: f32) -> f32 {
+        let output = self.gain * sample + self.state[0];
+        self.state[0] = self.state[1] - self.feedback[0] * output;
+        self.state[1] = -self.gain * sample - self.feedback[1] * output;
+        output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_RATE: f32 = 48_000.0;
+
+    fn play(analyser: &mut Analyser, tones: &[(f32, f32)], secs: f32) -> Levels {
+        for i in 0..(secs * SAMPLE_RATE) as usize {
+            let time = i as f32 / SAMPLE_RATE;
+            let sample = tones
+                .iter()
+                .map(|(hz, volume)| volume * (TAU * hz * time).sin())
+                .sum();
+            analyser.push(sample);
+        }
+        analyser.levels()
+    }
+
+    #[test]
+    fn each_band_hears_its_own_octave_best() {
+        for octave in 0..BANDS {
+            let mut analyser = Analyser::new(SAMPLE_RATE);
+            let hz = LOWEST_BAND_HZ * (1 << octave) as f32;
+            play(&mut analyser, &[(hz, 0.5)], 1.0);
+            let loudest = (0..BANDS)
+                .max_by(|&a, &b| {
+                    analyser.bands[a]
+                        .envelope
+                        .total_cmp(&analyser.bands[b].envelope)
+                })
+                .unwrap();
+            assert_eq!(loudest, octave);
+        }
+    }
+
+    #[test]
+    fn a_band_can_fade_while_another_holds() {
+        let mut analyser = Analyser::new(SAMPLE_RATE);
+        play(&mut analyser, &[(120.0, 0.3), (3840.0, 0.3)], 2.0);
+        let levels = play(&mut analyser, &[(3840.0, 0.3)], 1.0).0;
+        assert!(levels[1] < 0.1 && levels[6] > 0.7, "{levels:?}");
+    }
+
+    #[test]
+    fn quiet_music_reads_as_strongly_as_loud_music() {
+        let loud = play(&mut Analyser::new(SAMPLE_RATE), &[(480.0, 0.8)], 2.0);
+        let quiet = play(&mut Analyser::new(SAMPLE_RATE), &[(480.0, 0.05)], 2.0);
+        assert!((loud.0[3] - quiet.0[3]).abs() < 0.05);
+    }
+
+    #[test]
+    fn silence_settles_to_nothing() {
+        let mut analyser = Analyser::new(SAMPLE_RATE);
+        play(&mut analyser, &[(480.0, 0.5)], 2.0);
+        let silent = play(&mut analyser, &[], 5.0);
+        assert!(silent.0.iter().all(|&level| level < 0.01), "{silent:?}");
+    }
+
+    #[test]
+    fn positions_blend_between_bands() {
+        let mut levels = Levels::default();
+        levels.0[0] = 1.0;
+        levels.0[BANDS - 1] = 0.5;
+        let half_a_band = 0.5 / (BANDS - 1) as f32;
+        assert_eq!(levels.at(0.0), 1.0);
+        assert!((levels.at(half_a_band) - 0.5).abs() < 1e-5);
+        assert_eq!(levels.at(1.0), 0.5);
+    }
+}

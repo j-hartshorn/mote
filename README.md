@@ -1,0 +1,43 @@
+# mote
+
+Calm particles for a spare terminal pane. Something slow to look at while you think, or while an agent works.
+
+```sh
+cargo install --path .
+mote
+mote --pattern waves --colours ocean --density 2
+mote --sound
+```
+
+`mote --help` lists every option.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| `p` / `P` | Next / previous pattern |
+| `c` / `C` | Next / previous colours |
+| `↑` / `↓` | Speed |
+| `→` / `←` | Density |
+| `s` | React to system sound |
+| `space` | Pause |
+| `?` | Show the keys |
+| `q` or `Esc` | Quit |
+
+**Patterns:** flow, drift, orbit, waves, rain, fireflies
+
+**Colours:** aurora, ocean, dusk, ember, forest, sakura, sand, moon
+
+## Sound
+
+With `--sound` or `s`, music makes the particles shimmer. The sound is split into eight octaves, and each particle glints when its own part of that range is playing. Sound never changes the speed. Without music, everything dims but keeps moving. Audio is analysed in memory, and never recorded or sent anywhere.
+
+This needs macOS 14.6 or later. macOS asks permission on behalf of your terminal app the first time. If it's refused, mote only hears silence. You can change it in System Settings under Privacy & Security, Screen & System Audio Recording.
+
+The terminal app also has to declare that it captures system audio. Rex does. Ghostty and iTerm don't seem to, so sound may not work there.
+
+If your output device is also a microphone, as some USB headsets are, mote can't listen to it.
+
+## Terminal
+
+Needs truecolour and a font with braille characters. Trails fade towards black, so a dark background looks best.
