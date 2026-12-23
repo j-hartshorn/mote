@@ -1,6 +1,6 @@
 use std::f32::consts::TAU;
 
-use crate::{canvas::Canvas, pattern::Pattern, sound::Levels};
+use crate::{canvas::Canvas, history::History, pattern::Pattern, sound::Levels};
 
 const FADE_SECS: f32 = 2.5;
 
@@ -55,6 +55,7 @@ impl Space {
 pub struct Field {
     particles: Vec<Particle>,
     space: Space,
+    history: History,
 }
 
 impl Field {
@@ -82,6 +83,8 @@ impl Field {
 
         self.space.time += dt;
         let space = self.space;
+        self.history
+            .record(dt, levels.unwrap_or_else(|| Levels::idle(space.time)));
 
         for particle in &mut self.particles {
             particle.age += dt;
@@ -89,12 +92,16 @@ impl Field {
                 *particle = Particle::spawn(space);
             }
 
-            let (vx, vy) = pattern.velocity(particle, space);
-            let glow = particle.fade()
-                * (0.5 + 0.5 * particle.depth)
-                * pattern.shimmer(particle, space)
-                * levels.map_or(1.0, |levels| twinkle(particle, levels, space.time));
-            let tone = tone(particle, space);
+            let (vx, vy) = pattern.velocity(particle, space, &self.history);
+            let shimmer = pattern.shimmer(particle, space, &self.history);
+            let (light, tone) = if pattern.draws_sound() {
+                (shimmer, shimmer)
+            } else {
+                let sparkle = levels.map_or(1.0, |levels| twinkle(particle, levels, space.time));
+                let light = (0.5 + 0.5 * particle.depth) * shimmer * sparkle;
+                (light, tone(particle, space))
+            };
+            let glow = particle.fade() * light;
 
             let (dx, dy) = (vx * dt, vy * dt);
             let plots = dx.abs().max(dy.abs()).ceil().max(1.0);
@@ -108,8 +115,8 @@ impl Field {
     }
 
     #[cfg(test)]
-    pub fn into_parts(self) -> (Vec<Particle>, Space) {
-        (self.particles, self.space)
+    pub fn into_parts(self) -> (Vec<Particle>, Space, History) {
+        (self.particles, self.space, self.history)
     }
 
     fn populate(&mut self, count: usize) {

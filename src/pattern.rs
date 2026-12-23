@@ -2,7 +2,10 @@ use std::f32::consts::{PI, TAU};
 
 use clap::ValueEnum;
 
-use crate::field::{Particle, Space};
+use crate::{
+    field::{Particle, Space},
+    history::History,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Pattern {
@@ -28,6 +31,14 @@ pub enum Pattern {
     Breathe,
     /// Lights swaying as they rise and dim
     Lanterns,
+    /// A spectrogram falling down the pane, low notes on the left
+    Waterfall,
+    /// A spectrogram spreading from the centre, low notes at the bottom
+    Halo,
+    /// Rows of peaks, each showing the sound a moment before the row below
+    Ridges,
+    /// Reeds that grow with the loudness of each pitch
+    Reeds,
 }
 
 impl Pattern {
@@ -44,6 +55,10 @@ impl Pattern {
             Self::Borealis => 1.0,
             Self::Breathe => 0.8,
             Self::Lanterns => 0.7,
+            Self::Waterfall => 0.3,
+            Self::Halo => 0.4,
+            Self::Ridges => 0.3,
+            Self::Reeds => 0.8,
         }
     }
 
@@ -61,11 +76,23 @@ impl Pattern {
             Self::Borealis => 3.0,
             Self::Breathe => 0.8,
             Self::Lanterns => 0.5,
+            Self::Waterfall => 6.0,
+            Self::Halo => 14.0,
+            Self::Ridges => 5.0,
+            Self::Reeds => 4.0,
         }
     }
 
+    /// Whether the pattern is itself a picture of the sound, coloured by loudness.
+    pub fn draws_sound(self) -> bool {
+        matches!(
+            self,
+            Self::Waterfall | Self::Halo | Self::Ridges | Self::Reeds
+        )
+    }
+
     /// Dots per second.
-    pub fn velocity(self, particle: &Particle, space: Space) -> (f32, f32) {
+    pub fn velocity(self, particle: &Particle, space: Space, history: &History) -> (f32, f32) {
         let Particle {
             x, y, depth, phase, ..
         } = *particle;
@@ -133,15 +160,32 @@ impl Pattern {
                 3.0 * (time * (0.3 + 0.3 * depth) + phase).sin(),
                 -3.0 - 6.0 * depth,
             ),
+            Self::Waterfall => (0.0, FALL_SPEED),
+            Self::Halo => {
+                let (vx, vy) = current(x, y, space, 140.0);
+                (vx * 0.4, vy * 0.4)
+            }
+            Self::Ridges => {
+                let peak = ridge_level(particle, space, history) * (RIDGE_SPACING - 4.0);
+                let rows = ridge_rows(height);
+                let base = ((y / height * rows).floor() + 1.0) / rows * height - 2.0;
+                let target = base - peak + (depth - 0.5) * 1.5;
+                (1.0, ((target - y) * 3.0).clamp(-12.0, 12.0))
+            }
+            Self::Reeds => (0.0, -2.0 - 4.0 * depth),
         }
     }
 
     /// Brightness from 0 to 1.
-    pub fn shimmer(self, particle: &Particle, space: Space) -> f32 {
+    pub fn shimmer(self, particle: &Particle, space: Space, history: &History) -> f32 {
         let Particle {
             x, y, depth, phase, ..
         } = *particle;
-        let Space { height, time, .. } = space;
+        let Space {
+            width,
+            height,
+            time,
+        } = space;
         match self {
             Self::Orbit => {
                 let (nx, ny) = space.centred(particle);
@@ -164,6 +208,19 @@ impl Pattern {
                 let rays = 0.6 + 0.4 * (x * 0.16 + sway * 2.0 + time * 0.25).sin();
                 (above * 12.0).min(1.0) * (1.0 - above).max(0.0) * rays
             }
+            Self::Waterfall => 0.1 + 0.9 * history.level(y / FALL_SPEED, x / width).powi(2),
+            Self::Halo => {
+                let (dx, dy) = (x - width / 2.0, y - height / 2.0);
+                let pitch = dx.abs().atan2(dy) / PI;
+                0.1 + 0.9 * history.level(dx.hypot(dy) / FALL_SPEED, pitch).powi(2)
+            }
+            Self::Ridges => 0.3 + 0.7 * ridge_level(particle, space, history),
+            Self::Reeds => {
+                let up = 1.0 - y / height;
+                let tip = 0.06 + 0.8 * history.level(0.0, x / width);
+                let inside = ((tip - up) / 0.08).clamp(0.0, 1.0);
+                inside * (0.25 + 0.75 * up / tip)
+            }
             Self::Lanterns => {
                 let flicker = 0.85 + 0.15 * (time * (0.8 + depth) + phase).sin();
                 (0.25 + 0.75 * y / height) * flicker
@@ -171,6 +228,22 @@ impl Pattern {
             Self::Flow | Self::Drift | Self::Waves | Self::Rain | Self::Breathe => 1.0,
         }
     }
+}
+
+const FALL_SPEED: f32 = 12.0;
+const RIDGE_SPACING: f32 = 20.0;
+
+fn ridge_rows(height: f32) -> f32 {
+    (height / RIDGE_SPACING).floor().max(1.0)
+}
+
+fn ridge_level(particle: &Particle, space: Space, history: &History) -> f32 {
+    const ROW_DELAY_SECS: f32 = 0.6;
+    let rows = ridge_rows(space.height);
+    let rows_behind = rows - 1.0 - (particle.y / space.height * rows).floor();
+    let across = particle.x / space.width;
+    let taper = (across * PI).sin();
+    taper * history.level(rows_behind * ROW_DELAY_SECS, across)
 }
 
 fn wave_rows(height: f32) -> f32 {
@@ -244,7 +317,7 @@ mod tests {
     use super::*;
     use crate::{canvas::Canvas, field::Field};
 
-    fn settled(pattern: Pattern, seconds: f32) -> (Vec<Particle>, Space) {
+    fn settled(pattern: Pattern, seconds: f32) -> (Vec<Particle>, Space, History) {
         const DT: f32 = 1.0 / 30.0;
         fastrand::seed(7);
         let mut canvas = Canvas::default();
@@ -264,7 +337,7 @@ mod tests {
             if matches!(pattern, Pattern::Waves | Pattern::Helix | Pattern::Breathe) {
                 continue;
             }
-            let (particles, space) = settled(*pattern, 120.0);
+            let (particles, space, _) = settled(*pattern, 120.0);
             let mut quadrants = [0usize; 4];
             for particle in &particles {
                 let right = usize::from(particle.x > space.width / 2.0);
@@ -287,7 +360,7 @@ mod tests {
             Pattern::Fireflies,
             Pattern::Ripples,
         ] {
-            let (particles, space) = settled(pattern, 120.0);
+            let (particles, space, _) = settled(pattern, 120.0);
             let margin = 4.0;
             let near_edge = particles.iter().filter(|particle| {
                 particle.x < margin
@@ -305,7 +378,7 @@ mod tests {
 
     #[test]
     fn waves_leave_clear_water_between_rows() {
-        let (particles, space) = settled(Pattern::Waves, 30.0);
+        let (particles, space, _) = settled(Pattern::Waves, 30.0);
         let spacing = space.height / wave_rows(space.height);
         let between_rows = particles.iter().filter(|particle| {
             let offset = particle.y % spacing;
@@ -318,11 +391,11 @@ mod tests {
     #[test]
     fn every_pattern_stays_calm() {
         for pattern in Pattern::value_variants() {
-            let (particles, space) = settled(*pattern, 20.0);
+            let (particles, space, history) = settled(*pattern, 20.0);
             for particle in &particles {
-                let (vx, vy) = pattern.velocity(particle, space);
+                let (vx, vy) = pattern.velocity(particle, space, &history);
                 assert!(vx.hypot(vy) < 40.0, "{pattern:?}: {vx} {vy}");
-                let glow = pattern.shimmer(particle, space);
+                let glow = pattern.shimmer(particle, space, &history);
                 assert!((0.0..=1.0).contains(&glow), "{pattern:?}: {glow}");
             }
         }

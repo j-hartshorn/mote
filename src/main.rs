@@ -1,5 +1,6 @@
 mod canvas;
 mod field;
+mod history;
 mod palette;
 mod pattern;
 mod sound;
@@ -274,7 +275,7 @@ mod tests {
     fn patterns_cycle_both_ways() {
         let mut app = app();
         press(&mut app, KeyCode::Char('P'));
-        assert_eq!(app.pattern, Pattern::Lanterns);
+        assert_eq!(app.pattern, Pattern::Reeds);
         press(&mut app, KeyCode::Char('p'));
         assert_eq!(app.pattern, Pattern::Flow);
     }

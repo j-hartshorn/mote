@@ -1,5 +1,5 @@
 use std::{
-    f32::consts::{SQRT_2, TAU},
+    f32::consts::{LN_2, TAU},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -12,19 +12,28 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
-const BANDS: usize = 8;
+const BANDS: usize = 24;
+const BANDS_PER_OCTAVE: f32 = 3.0;
 
-/// How loud each octave is right now, from 0 to 1, relative to its own last few seconds.
+/// How loud each third of an octave is right now, from 0 to 1, relative to its own last few seconds.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Levels([f32; BANDS]);
 
 impl Levels {
     /// Spreads the bands across 0 to 1, lowest first, blending between neighbours.
-    pub fn at(self, position: f32) -> f32 {
+    pub fn at(&self, position: f32) -> f32 {
         let position = position.clamp(0.0, 1.0) * (BANDS - 1) as f32;
         let band = (position as usize).min(BANDS - 2);
         let mix = position - band as f32;
         self.0[band] + (self.0[band + 1] - self.0[band]) * mix
+    }
+
+    /// Slow, wandering levels to draw when there's nothing to listen to.
+    pub fn idle(time: f32) -> Self {
+        Self(std::array::from_fn(|band| {
+            let band = band as f32;
+            ((band * 0.37 + time * 0.5).sin() * (band * 0.16 - time * 0.31).cos()).powi(2)
+        }))
     }
 }
 
@@ -96,13 +105,13 @@ impl Listener {
     }
 }
 
-const LOWEST_BAND_HZ: f32 = 60.0;
+const LOWEST_BAND_HZ: f32 = 50.0;
 const ATTACK_SECS: f32 = 0.35;
 const RELEASE_SECS: f32 = 0.7;
 const PEAK_SECS: f32 = 12.0;
 const QUIETEST_PEAK: f32 = 0.0005;
 
-/// Splits sound into octaves and follows each one's loudness, slowly enough to look calm.
+/// Splits sound into bands and follows each one's loudness, slowly enough to look calm.
 struct Analyser {
     bands: [Band; BANDS],
     attack: f32,
@@ -120,8 +129,8 @@ impl Analyser {
     fn new(sample_rate: f32) -> Self {
         let rate = |secs: f32| 1.0 - (-1.0 / (secs * sample_rate)).exp();
         Self {
-            bands: std::array::from_fn(|octave| Band {
-                filter: BandPass::new(LOWEST_BAND_HZ * (1 << octave) as f32, sample_rate),
+            bands: std::array::from_fn(|band| Band {
+                filter: BandPass::new(centre_hz(band), sample_rate),
                 envelope: 0.0,
                 peak: QUIETEST_PEAK,
             }),
@@ -154,7 +163,11 @@ impl Analyser {
     }
 }
 
-/// A one octave wide biquad, from the Audio EQ Cookbook.
+fn centre_hz(band: usize) -> f32 {
+    LOWEST_BAND_HZ * (band as f32 / BANDS_PER_OCTAVE).exp2()
+}
+
+/// A biquad one band wide, from the Audio EQ Cookbook.
 struct BandPass {
     gain: f32,
     feedback: [f32; 2],
@@ -164,7 +177,7 @@ struct BandPass {
 impl BandPass {
     fn new(centre_hz: f32, sample_rate: f32) -> Self {
         let (sin, cos) = (TAU * centre_hz / sample_rate).sin_cos();
-        let alpha = sin / (2.0 * SQRT_2);
+        let alpha = sin * (LN_2 / (2.0 * BANDS_PER_OCTAVE)).sinh();
         let scale = 1.0 / (1.0 + alpha);
         Self {
             gain: alpha * scale,
@@ -200,11 +213,10 @@ mod tests {
     }
 
     #[test]
-    fn each_band_hears_its_own_octave_best() {
-        for octave in 0..BANDS {
+    fn each_band_hears_its_own_pitch_best() {
+        for band in 0..BANDS {
             let mut analyser = Analyser::new(SAMPLE_RATE);
-            let hz = LOWEST_BAND_HZ * (1 << octave) as f32;
-            play(&mut analyser, &[(hz, 0.5)], 1.0);
+            play(&mut analyser, &[(centre_hz(band), 0.5)], 1.0);
             let loudest = (0..BANDS)
                 .max_by(|&a, &b| {
                     analyser.bands[a]
@@ -212,29 +224,41 @@ mod tests {
                         .total_cmp(&analyser.bands[b].envelope)
                 })
                 .unwrap();
-            assert_eq!(loudest, octave);
+            assert_eq!(loudest, band);
         }
     }
 
     #[test]
     fn a_band_can_fade_while_another_holds() {
         let mut analyser = Analyser::new(SAMPLE_RATE);
-        play(&mut analyser, &[(120.0, 0.3), (3840.0, 0.3)], 2.0);
-        let levels = play(&mut analyser, &[(3840.0, 0.3)], 1.0).0;
-        assert!(levels[1] < 0.1 && levels[6] > 0.7, "{levels:?}");
+        play(
+            &mut analyser,
+            &[(centre_hz(4), 0.3), (centre_hz(18), 0.3)],
+            2.0,
+        );
+        let levels = play(&mut analyser, &[(centre_hz(18), 0.3)], 1.0).0;
+        assert!(levels[4] < 0.1 && levels[18] > 0.7, "{levels:?}");
     }
 
     #[test]
     fn quiet_music_reads_as_strongly_as_loud_music() {
-        let loud = play(&mut Analyser::new(SAMPLE_RATE), &[(480.0, 0.8)], 2.0);
-        let quiet = play(&mut Analyser::new(SAMPLE_RATE), &[(480.0, 0.05)], 2.0);
-        assert!((loud.0[3] - quiet.0[3]).abs() < 0.05);
+        let loud = play(
+            &mut Analyser::new(SAMPLE_RATE),
+            &[(centre_hz(10), 0.8)],
+            2.0,
+        );
+        let quiet = play(
+            &mut Analyser::new(SAMPLE_RATE),
+            &[(centre_hz(10), 0.05)],
+            2.0,
+        );
+        assert!((loud.0[10] - quiet.0[10]).abs() < 0.05);
     }
 
     #[test]
     fn silence_settles_to_nothing() {
         let mut analyser = Analyser::new(SAMPLE_RATE);
-        play(&mut analyser, &[(480.0, 0.5)], 2.0);
+        play(&mut analyser, &[(centre_hz(10), 0.5)], 2.0);
         let silent = play(&mut analyser, &[], 5.0);
         assert!(silent.0.iter().all(|&level| level < 0.01), "{silent:?}");
     }
