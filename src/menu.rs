@@ -28,10 +28,16 @@ pub enum Menu {
 
 impl Menu {
     /// Returns the centered screen rectangle this menu occupies for a terminal of `(cols, rows)`.
+    /// Matches `Rect::new(0, 0, cols, rows).centered(Constraint::Length(MENU_WIDTH), Constraint::Length(height))`
+    /// in O(1) integer arithmetic without invoking ratatui's constraint solver.
     #[inline]
     pub fn rect(self, cols: u16, rows: u16) -> Rect {
         let height = self.item_count() as u16 + 2;
-        Rect::new(0, 0, cols, rows).centered(Constraint::Length(MENU_WIDTH), Constraint::Length(height))
+        let w = MENU_WIDTH.min(cols);
+        let h = height.min(rows);
+        let x = (cols - w).div_ceil(2);
+        let y = (rows - h).div_ceil(2);
+        Rect::new(x, y, w, h)
     }
 
     /// Number of selectable items in this menu.
@@ -221,4 +227,27 @@ pub fn index_of<T: ValueEnum + PartialEq>(value: T) -> usize {
         .iter()
         .position(|item| *item == value)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_rect_matches_ratatui_centered_exhaustively() {
+        for menu in [Menu::Pattern(Pattern::Flow), Menu::Palette(Palette::Aurora)] {
+            let h = menu.item_count() as u16 + 2;
+            for cols in 0..=210u16 {
+                for rows in 0..=70u16 {
+                    let expected = Rect::new(0, 0, cols, rows)
+                        .centered(Constraint::Length(MENU_WIDTH), Constraint::Length(h));
+                    assert_eq!(
+                        menu.rect(cols, rows),
+                        expected,
+                        "mismatch for {menu:?} at {cols}x{rows}"
+                    );
+                }
+            }
+        }
+    }
 }

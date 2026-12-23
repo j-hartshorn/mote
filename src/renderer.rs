@@ -1,5 +1,9 @@
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    sync::OnceLock,
+};
 
+use clap::ValueEnum;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -11,9 +15,29 @@ use ratatui::{
 use crate::{
     canvas::Canvas,
     menu::{MENU_WIDTH, Menu},
-    palette::Palette,
+    palette::{GLOW_LUT_LEN, Palette, TONE_LUT_LEN},
     pattern::Pattern,
 };
+
+const PALETTE_LUT_LEN: usize = TONE_LUT_LEN * GLOW_LUT_LEN;
+
+fn palette_fg_lut(palette: Palette) -> &'static [CellFg; PALETTE_LUT_LEN] {
+    static LUTS: OnceLock<Vec<[CellFg; PALETTE_LUT_LEN]>> = OnceLock::new();
+    let luts = LUTS.get_or_init(|| {
+        Palette::value_variants()
+            .iter()
+            .map(|&p| {
+                let rgb = p.rgb_lut();
+                let mut out = [CellFg::RESET; PALETTE_LUT_LEN];
+                for (dst, &[r, g, b]) in out.iter_mut().zip(rgb.iter()) {
+                    *dst = CellFg::rgb(r, g, b);
+                }
+                out
+            })
+            .collect()
+    });
+    &luts[palette as usize]
+}
 
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
@@ -188,8 +212,6 @@ pub struct TerminalRenderer<W: Write> {
     emitted_fg: CellFg,
     needs_clear: bool,
     last_lit_count: usize,
-    // Phase 1 temporary scratch buffer for Canvas::draw before @canvas merges visible_cells().
-    canvas_scratch: Buffer,
     // Tiny scratch buffer used only for non-ASCII notices or tiny-terminal menu fallback.
     overlay_scratch: Buffer,
 }
@@ -212,7 +234,6 @@ impl<W: Write> TerminalRenderer<W> {
             emitted_fg: CellFg::RESET,
             needs_clear: false,
             last_lit_count: 0,
-            canvas_scratch: Buffer::empty(Rect::new(0, 0, cols, rows)),
             overlay_scratch: Buffer::empty(Rect::ZERO),
         }
     }
@@ -253,7 +274,6 @@ impl<W: Write> TerminalRenderer<W> {
         self.prev_bits.resize(words, 0);
         self.curr_bits.clear();
         self.curr_bits.resize(words, 0);
-        self.canvas_scratch.resize(Rect::new(0, 0, cols, rows));
         self.emitted_fg = CellFg::RESET;
         self.last_lit_count = 0;
         if had_size {
@@ -284,23 +304,52 @@ impl<W: Write> TerminalRenderer<W> {
         }
     }
 
-    /// Populates the staging buffer with the settled `Canvas` cells for `palette`.
+    /// Populates the staging buffer directly from `canvas.visible_cells()` and pre-packed `CellFg`
+    /// palette LUTs, bypassing `ratatui::Buffer` completely.
     pub fn draw_canvas(&mut self, canvas: &Canvas, palette: Palette) {
-        if self.cols == 0 || self.rows == 0 {
+        let (grid_cols, grid_rows) = canvas.grid_size();
+        if self.cols == 0 || self.rows == 0 || grid_cols == 0 || grid_rows == 0 {
             return;
         }
-        // Phase 1 bridge: will be replaced in Phase 2 by direct `canvas.visible_cells()` + `palette.rgb_lut()`.
-        let area = Rect::new(0, 0, self.cols, self.rows);
-        self.canvas_scratch.reset();
-        canvas.draw(palette, area, &mut self.canvas_scratch);
-        for (idx, cell) in self.canvas_scratch.content.iter().enumerate() {
-            let sym = cell.symbol();
-            if sym == " " && cell.fg == Color::Reset {
-                continue;
+        let fg_lut = palette_fg_lut(palette);
+        let visible = canvas.visible_cells();
+
+        if grid_cols == self.cols && grid_rows == self.rows {
+            let cell_count = self.cell_count;
+            assert!(self.curr.len() >= cell_count);
+            assert!(self.curr_bits.len() * 64 >= cell_count);
+            let curr_ptr = self.curr.as_mut_ptr();
+            let bits_ptr = self.curr_bits.as_mut_ptr();
+            for vc in visible {
+                let idx = vc.index as usize;
+                let lut_idx =
+                    usize::from(vc.tone_idx) * GLOW_LUT_LEN + usize::from(vc.glow_idx);
+                if idx < cell_count && lut_idx < PALETTE_LUT_LEN {
+                    // SAFETY: `idx < cell_count <= curr.len()`, `(idx >> 6) < curr_bits.len()`,
+                    // and `lut_idx < PALETTE_LUT_LEN == fg_lut.len()`.
+                    unsafe {
+                        let fg = *fg_lut.get_unchecked(lut_idx);
+                        *curr_ptr.add(idx) = ScreenCell::braille(vc.mask, fg);
+                        *bits_ptr.add(idx >> 6) |= 1u64 << (idx & 63);
+                    }
+                }
             }
-            if let Some(ch) = sym.chars().next() {
-                self.curr[idx] = ScreenCell::new(ch, CellFg::from_ratatui(cell.fg));
-                self.curr_bits[idx >> 6] |= 1u64 << (idx & 63);
+        } else {
+            let g_cols = usize::from(grid_cols);
+            let r_cols = usize::from(self.cols);
+            let max_w = usize::from(self.cols.min(grid_cols));
+            let max_h = usize::from(self.rows.min(grid_rows));
+            for vc in visible {
+                let g_idx = vc.index as usize;
+                let y = g_idx / g_cols;
+                let x = g_idx - y * g_cols;
+                let lut_idx =
+                    usize::from(vc.tone_idx) * GLOW_LUT_LEN + usize::from(vc.glow_idx);
+                if x < max_w && y < max_h && lut_idx < PALETTE_LUT_LEN {
+                    let idx = y * r_cols + x;
+                    self.curr[idx] = ScreenCell::braille(vc.mask, fg_lut[lut_idx]);
+                    self.curr_bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
             }
         }
     }
@@ -673,14 +722,19 @@ unsafe fn emit_cell_unchecked(
     unsafe { write_char_unchecked(p, pos, cell.ch) }
 }
 
-const FIXED_SGR: [[u8; 8]; 3] = [*b"\x1b[39m\0\0\0", *b"\x1b[90m\0\0\0", *b"\x1b[37m\0\0\0"];
+const SGR_RGB_PREFIX: [u8; 8] = [0x1B, b'[', b'3', b'8', b';', b'2', b';', 0];
+const FIXED_SGR: [[u8; 8]; 3] = [
+    [0x1B, b'[', b'3', b'9', b'm', 0, 0, 0],
+    [0x1B, b'[', b'9', b'0', b'm', 0, 0, 0],
+    [0x1B, b'[', b'3', b'7', b'm', 0, 0, 0],
+];
 
 #[inline(always)]
 unsafe fn write_sgr_unchecked(p: *mut u8, mut pos: usize, fg: CellFg) -> usize {
     unsafe {
         let tag = fg.tag();
         if tag == 3 {
-            std::ptr::copy_nonoverlapping(b"\x1b[38;2;\0".as_ptr(), p.add(pos), 8);
+            std::ptr::copy_nonoverlapping(SGR_RGB_PREFIX.as_ptr(), p.add(pos), 8);
             pos = write_dec_delim(p, pos + 7, *DEC_SEMI.get_unchecked(usize::from(fg.r())));
             pos = write_dec_delim(p, pos, *DEC_SEMI.get_unchecked(usize::from(fg.g())));
             write_dec_delim(p, pos, *DEC_M.get_unchecked(usize::from(fg.b())))
@@ -776,8 +830,7 @@ mod tests {
             let s_h = std::str::from_utf8(&e_h.bytes[..e_h.len as usize]).unwrap();
             assert_eq!(s_h, format!("{i}H"));
         }
-        for i in 0..256 {
-            let e_m = DEC_M[i];
+        for (i, &e_m) in DEC_M.iter().enumerate() {
             let s_m = std::str::from_utf8(&e_m.bytes[..e_m.len as usize]).unwrap();
             assert_eq!(s_m, format!("{i}m"));
         }
