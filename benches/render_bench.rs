@@ -159,7 +159,7 @@ impl Harness {
 
     /// Runs one full end-to-end frame matching `src/main.rs` lines 147-155 & 323-351.
     #[inline(never)]
-    fn render_frame_e2e(&mut self, scenario: &Scenario) -> (usize, u64) {
+    fn render_frame_e2e(&mut self, scenario: &Scenario) -> usize {
         let pattern = self.current_pattern(scenario);
         let sound = self.current_sound(scenario);
         let coverage = COVERAGES[scenario.density_idx];
@@ -202,9 +202,9 @@ impl Harness {
 
         let mut writer = self.sink.0.borrow_mut();
         let bytes = writer.len();
-        let hash = fnv1a_sample(black_box(writer.as_slice()));
+        black_box(writer.as_slice());
         writer.clear();
-        (bytes, hash)
+        bytes
     }
 
     /// Runs one full end-to-end frame with per-stage timing breakdown.
@@ -212,7 +212,7 @@ impl Harness {
     fn render_frame_staged(
         &mut self,
         scenario: &Scenario,
-    ) -> (Duration, Duration, Duration, Duration, Duration, usize, usize) {
+    ) -> (Duration, Duration, Duration, Duration, Duration, usize, usize, u64) {
         let pattern = self.current_pattern(scenario);
         let sound = self.current_sound(scenario);
         let coverage = COVERAGES[scenario.density_idx];
@@ -287,13 +287,13 @@ impl Harness {
 
         let mut writer = self.sink.0.borrow_mut();
         let bytes = writer.len();
-        black_box(writer.as_slice());
+        let hash = fnv1a_sample(black_box(writer.as_slice()));
         writer.clear();
 
         let flush_dur = (t_enter_closure - t_start) + (t_end - t_exit_closure);
         let total_dur = step_dur + settle_dur + draw_dur + flush_dur;
         (
-            total_dur, step_dur, settle_dur, draw_dur, flush_dur, bytes, lit_cells,
+            total_dur, step_dur, settle_dur, draw_dur, flush_dur, bytes, lit_cells, hash,
         )
     }
 }
@@ -315,22 +315,20 @@ fn run_scenario(scenario: &Scenario, warmup: usize, frames: usize) -> BenchStats
     }
 
     let mut total_bytes = 0usize;
-    let mut checksum = 0u64;
     let t0 = Instant::now();
     for _ in 0..frames {
-        let (bytes, hash) = e2e_harness.render_frame_e2e(scenario);
-        total_bytes += bytes;
-        checksum = checksum.rotate_left(7) ^ hash;
+        total_bytes += e2e_harness.render_frame_e2e(scenario);
     }
     let e2e_elapsed = t0.elapsed();
-    black_box(checksum);
+    black_box(total_bytes);
     assert!(
         total_bytes > 0,
         "scenario {} emitted 0 ANSI bytes",
         scenario.label
     );
 
-    // Pass B: Identical seed & warmup with per-stage timers & per-frame percentile tracking.
+    // Pass B: Identical seed & warmup with per-stage timers, percentiles, and deterministic checksum
+    // (checksum is computed after t_end so it adds zero timing overhead).
     let mut staged_harness = Harness::new(scenario.width, scenario.height, scenario.seed);
     for _ in 0..warmup {
         black_box(staged_harness.render_frame_e2e(scenario));
@@ -342,9 +340,10 @@ fn run_scenario(scenario: &Scenario, warmup: usize, frames: usize) -> BenchStats
     let mut sum_draw = Duration::ZERO;
     let mut sum_flush = Duration::ZERO;
     let mut sum_lit = 0usize;
+    let mut checksum = 0u64;
 
     for _ in 0..frames {
-        let (total, step, settle, draw, flush, _bytes, lit) =
+        let (total, step, settle, draw, flush, _bytes, lit, hash) =
             staged_harness.render_frame_staged(scenario);
         frame_us_samples.push(total.as_secs_f64() * 1e6);
         sum_step += step;
@@ -352,7 +351,9 @@ fn run_scenario(scenario: &Scenario, warmup: usize, frames: usize) -> BenchStats
         sum_draw += draw;
         sum_flush += flush;
         sum_lit += lit;
+        checksum = checksum.rotate_left(7) ^ hash;
     }
+    black_box(checksum);
 
     frame_us_samples.sort_by(f64::total_cmp);
     let p50_us = percentile(&frame_us_samples, 0.50);

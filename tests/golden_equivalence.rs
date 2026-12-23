@@ -614,7 +614,7 @@ impl AnsiEmulator {
                 }
             }
             'h' | 'l' => {} // private modes (sync update, cursor visibility)
-            _ => {}
+            other => panic!("unhandled CSI sequence '\\x1b[{params}{other}'"),
         }
     }
 
