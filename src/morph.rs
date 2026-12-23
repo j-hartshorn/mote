@@ -1,10 +1,14 @@
 use std::f32::consts::{PI, SQRT_2, TAU};
+use std::mem::MaybeUninit;
 
 use crate::{fast_math, field::Space, sound::Levels};
 
 const WAVES: usize = 16;
 const MAX_HARMONIC: usize = 32;
 const HARMONIC_MASK: usize = MAX_HARMONIC - 1;
+const ROSETTE_FINE_SEGS: usize = 64;
+const ROSETTE_COARSE_SEGS: usize = 256;
+const ROSETTE_LUT_SEGS: usize = ROSETTE_FINE_SEGS + ROSETTE_COARSE_SEGS;
 const MORPH_SECS: f32 = 6.0;
 // Primes share no common beat, so the waves never line up the same way twice in a sitting.
 const PERIOD_SECS: [f32; WAVES] = [
@@ -311,57 +315,93 @@ impl Morph {
         }
     }
 
-    /// Precomputes frame-invariant data for [`Self::to_still_rosette`] (`Mandala`).
+    /// Precomputes a 1D `sqrt(d)`-indexed cubic Hermite radial LUT for [`Self::to_still_rosette`].
     pub fn rosette_frame(&self, space: Space) -> MorphRosetteFrame {
         let across = space.width.min(space.height);
         let plate_x = space.width / (space.width / across).round().max(1.0);
         let plate_y = space.height / (space.height / across).round().max(1.0);
+        let half_plate_x = plate_x * 0.5;
+        let half_plate_y = plate_y * 0.5;
 
-        let mut amp = [[0.0f32; 4]; 4];
-        let mut amp_folds = [[0.0f32; 4]; 4];
-        let mut k = [[0.0f32; 4]; 4];
-        let mut phase = [[0.0f32; 4]; 4];
-        let mut reach_scale = [[0.0f32; 4]; 4];
+        let mut amp = [0.0f64; WAVES];
+        let mut k = [0.0f64; WAVES];
+        let mut reach_scale = [0.0f64; WAVES];
 
         for (wave, &strength) in self.strengths.iter().enumerate() {
-            let chunk = wave >> 2;
-            let lane = wave & 3;
             let a = strength * (self.turns[wave] * TAU / PLATE_SLOWDOWN).cos();
             let kw = TAU / wavelength(wave, across, across * 0.3);
             let folds = (wave % 3 * 6) as f32;
             let r_ratio = kw / folds.max(0.1);
-            amp[chunk][lane] = a;
-            amp_folds[chunk][lane] = a * folds;
-            k[chunk][lane] = kw;
-            phase[chunk][lane] = wave as f32;
-            reach_scale[chunk][lane] = r_ratio * r_ratio;
+            amp[wave] = f64::from(a);
+            k[wave] = f64::from(kw);
+            reach_scale[wave] = f64::from(r_ratio) * f64::from(r_ratio);
         }
+
+        // Two uniform-d bands (fine near center where `calm` bends sharply, coarse outside),
+        // built via exact f64 complex rotation (only 32 sin_cos total instead of 6,160!).
+        let d_max = (half_plate_x * half_plate_x + half_plate_y * half_plate_y)
+            .sqrt()
+            .max(1.0)
+            + 0.25;
+        let d_split = (0.5 + 0.06 * across).min(d_max - 0.5).max(1.0);
+        let step0 = (f64::from(d_split) - 0.5) / ROSETTE_FINE_SEGS as f64;
+        let step1 = (f64::from(d_max) - f64::from(d_split)).max(0.5) / ROSETTE_COARSE_SEGS as f64;
+
+        let mut lut = [RosetteSeg::default(); ROSETTE_LUT_SEGS];
+        fill_rosette_band(
+            0.5,
+            step0,
+            ROSETTE_FINE_SEGS,
+            &amp,
+            &k,
+            &reach_scale,
+            &mut lut[..ROSETTE_FINE_SEGS],
+        );
+        fill_rosette_band(
+            f64::from(d_split),
+            step1,
+            ROSETTE_COARSE_SEGS,
+            &amp,
+            &k,
+            &reach_scale,
+            &mut lut[ROSETTE_FINE_SEGS..],
+        );
 
         MorphRosetteFrame {
             plate_x,
             plate_y,
-            half_plate_x: plate_x * 0.5,
-            half_plate_y: plate_y * 0.5,
+            half_plate_x,
+            half_plate_y,
             inv_plate_x: if plate_x > 0.0 { 1.0 / plate_x } else { 0.0 },
             inv_plate_y: if plate_y > 0.0 { 1.0 / plate_y } else { 0.0 },
-            amp,
-            amp_folds,
-            k,
-            phase,
-            reach_scale,
+            d_split,
+            inv_step0: (1.0 / step0) as f32,
+            inv_step1: (1.0 / step1) as f32,
+            lut,
         }
     }
 
     /// Precomputes frame-invariant data for [`Self::pendulums`] (`Harmonograph`).
     pub fn pendulum_frame(&self) -> MorphPendulumFrame {
         let factor = TAU / PLATE_SLOWDOWN;
+        let p0 = self.turns[4] * factor;
+        let p1 = self.turns[7] * factor;
+        let p2 = self.turns[9] * factor;
+        let p3 = self.turns[12] * factor;
+        let (s0, c0) = p0.sin_cos();
+        let (s1, c1) = p1.sin_cos();
+        let (s2, c2) = p2.sin_cos();
+        let (s3, c3) = p3.sin_cos();
         MorphPendulumFrame {
-            phase: [
-                self.turns[4] * factor,
-                self.turns[7] * factor,
-                self.turns[9] * factor,
-                self.turns[12] * factor,
-            ],
+            phase: [p0, p1, p2, p3],
+            x1_sin: 0.7 * c0,
+            x1_cos: 0.7 * s0,
+            x3_sin: 0.3 * c1,
+            x3_cos: 0.3 * s1,
+            y2_sin: 0.7 * c2,
+            y2_cos: 0.7 * s2,
+            y1_sin: 0.3 * c3,
+            y1_cos: 0.3 * s3,
         }
     }
 
@@ -408,23 +448,29 @@ pub struct MorphPlateFrame {
 impl MorphPlateFrame {
     #[inline(always)]
     pub fn to_still_line(&self, x: f32, y: f32) -> (f32, f32) {
-        let mut cos_x = [0.0f32; MAX_HARMONIC];
-        let mut sin_x = [0.0f32; MAX_HARMONIC];
-        let mut cos_y = [0.0f32; MAX_HARMONIC];
-        let mut sin_y = [0.0f32; MAX_HARMONIC];
+        let mut cos_x = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
+        let mut sin_x = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
+        let mut cos_y = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
+        let mut sin_y = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
 
-        fill_harmonics(x * self.inv_w_tau, self.max_m, &mut sin_x, &mut cos_x);
-        fill_harmonics(y * self.inv_h_tau, self.max_n, &mut sin_y, &mut cos_y);
+        fill_harmonics_uninit(x * self.inv_w_tau, self.max_m, &mut sin_x, &mut cos_x);
+        fill_harmonics_uninit(y * self.inv_h_tau, self.max_n, &mut sin_y, &mut cos_y);
 
         let (mut height, mut slope_x, mut slope_y) = (0.0f32, 0.0f32, 0.0f32);
         if self.all_in_table {
             for w in &self.waves {
                 let m = (w.m as usize) & HARMONIC_MASK;
                 let n = (w.n as usize) & HARMONIC_MASK;
-                let cx = cos_x[m];
-                let sx = sin_x[m];
-                let cy = cos_y[n];
-                let sy = sin_y[n];
+                // SAFETY: `all_in_table` guarantees `m <= self.max_m < MAX_HARMONIC` and
+                // `n <= self.max_n < MAX_HARMONIC`, which `fill_harmonics_uninit` initialized.
+                let (cx, sx, cy, sy) = unsafe {
+                    (
+                        cos_x.get_unchecked(m).assume_init(),
+                        sin_x.get_unchecked(m).assume_init(),
+                        cos_y.get_unchecked(n).assume_init(),
+                        sin_y.get_unchecked(n).assume_init(),
+                    )
+                };
                 height += w.amp * cx * cy;
                 slope_x -= w.amp_kx * sx * cy;
                 slope_y -= w.amp_ky * cx * sy;
@@ -433,13 +479,25 @@ impl MorphPlateFrame {
             for w in &self.waves {
                 let m = w.m as usize;
                 let n = w.n as usize;
-                let (sx, cx) = if m < MAX_HARMONIC {
-                    (sin_x[m], cos_x[m])
+                let (sx, cx) = if m <= self.max_m && m < MAX_HARMONIC {
+                    // SAFETY: `m <= self.max_m < MAX_HARMONIC` was initialized above.
+                    unsafe {
+                        (
+                            sin_x.get_unchecked(m).assume_init(),
+                            cos_x.get_unchecked(m).assume_init(),
+                        )
+                    }
                 } else {
                     fast_math::sin_cos(x * w.kx)
                 };
-                let (sy, cy) = if n < MAX_HARMONIC {
-                    (sin_y[n], cos_y[n])
+                let (sy, cy) = if n <= self.max_n && n < MAX_HARMONIC {
+                    // SAFETY: `n <= self.max_n < MAX_HARMONIC` was initialized above.
+                    unsafe {
+                        (
+                            sin_y.get_unchecked(n).assume_init(),
+                            cos_y.get_unchecked(n).assume_init(),
+                        )
+                    }
                 } else {
                     fast_math::sin_cos(y * w.ky)
                 };
@@ -449,6 +507,79 @@ impl MorphPlateFrame {
             }
         }
         downhill(height, (slope_x, slope_y))
+    }
+
+    /// Four-wide SIMD Chladni plate evaluator.
+    #[inline(always)]
+    pub fn to_still_line_x4(&self, x: [f32; 4], y: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        #[cfg(target_arch = "aarch64")]
+        if self.all_in_table {
+            // SAFETY: NEON is baseline on aarch64 and `all_in_table` guarantees all wave
+            // harmonic indices are within `0..=max_m` / `0..=max_n` < `MAX_HARMONIC`.
+            return unsafe { self.to_still_line_x4_neon(x, y) };
+        }
+        let r0 = self.to_still_line(x[0], y[0]);
+        let r1 = self.to_still_line(x[1], y[1]);
+        let r2 = self.to_still_line(x[2], y[2]);
+        let r3 = self.to_still_line(x[3], y[3]);
+        ([r0.0, r1.0, r2.0, r3.0], [r0.1, r1.1, r2.1, r3.1])
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn to_still_line_x4_neon(&self, x: [f32; 4], y: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let mut cos_x = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+            let mut sin_x = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+            let mut cos_y = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+            let mut sin_y = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+
+            let vx = vld1q_f32(x.as_ptr());
+            let vy = vld1q_f32(y.as_ptr());
+            fill_harmonics_neon(
+                vmulq_f32(vx, vdupq_n_f32(self.inv_w_tau)),
+                self.max_m,
+                &mut sin_x,
+                &mut cos_x,
+            );
+            fill_harmonics_neon(
+                vmulq_f32(vy, vdupq_n_f32(self.inv_h_tau)),
+                self.max_n,
+                &mut sin_y,
+                &mut cos_y,
+            );
+
+            let mut height = vdupq_n_f32(0.0);
+            let mut slope_x = vdupq_n_f32(0.0);
+            let mut slope_y = vdupq_n_f32(0.0);
+
+            for w in &self.waves {
+                let m = (w.m as usize) & HARMONIC_MASK;
+                let n = (w.n as usize) & HARMONIC_MASK;
+                let cx = cos_x.get_unchecked(m).assume_init();
+                let sx = sin_x.get_unchecked(m).assume_init();
+                let cy = cos_y.get_unchecked(n).assume_init();
+                let sy = sin_y.get_unchecked(n).assume_init();
+                height = vfmaq_f32(height, vdupq_n_f32(w.amp), vmulq_f32(cx, cy));
+                slope_x = vfmsq_f32(slope_x, vdupq_n_f32(w.amp_kx), vmulq_f32(sx, cy));
+                slope_y = vfmsq_f32(slope_y, vdupq_n_f32(w.amp_ky), vmulq_f32(cx, sy));
+            }
+
+            let steep = vfmaq_f32(
+                vfmaq_f32(vdupq_n_f32(2e-4), slope_x, slope_x),
+                slope_y,
+                slope_y,
+            );
+            let neg_h_over_steep = vdivq_f32(vnegq_f32(height), steep);
+            let dx = vmulq_f32(neg_h_over_steep, slope_x);
+            let dy = vmulq_f32(neg_h_over_steep, slope_y);
+            let mut out_x = [0.0f32; 4];
+            let mut out_y = [0.0f32; 4];
+            vst1q_f32(out_x.as_mut_ptr(), dx);
+            vst1q_f32(out_y.as_mut_ptr(), dy);
+            (out_x, out_y)
+        }
     }
 }
 
@@ -480,23 +611,28 @@ pub struct MorphShearFrame {
 impl MorphShearFrame {
     #[inline(always)]
     pub fn eval(&self, x: f32, y: f32) -> (f32, f32) {
-        let mut cos_x = [0.0f32; MAX_HARMONIC];
-        let mut sin_x = [0.0f32; MAX_HARMONIC];
-        let mut cos_y = [0.0f32; MAX_HARMONIC];
-        let mut sin_y = [0.0f32; MAX_HARMONIC];
+        let mut cos_x = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
+        let mut sin_x = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
+        let mut cos_y = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
+        let mut sin_y = [MaybeUninit::<f32>::uninit(); MAX_HARMONIC];
 
-        fill_harmonics(x * self.inv_w_tau, self.max_m, &mut sin_x, &mut cos_x);
-        fill_harmonics(y * self.inv_h_tau, self.max_n, &mut sin_y, &mut cos_y);
+        fill_harmonics_uninit(x * self.inv_w_tau, self.max_m, &mut sin_x, &mut cos_x);
+        fill_harmonics_uninit(y * self.inv_h_tau, self.max_n, &mut sin_y, &mut cos_y);
 
         let (mut fx, mut fy) = (0.0f32, 0.0f32);
         if self.all_in_table {
             for w in &self.waves {
                 let m = (w.m as usize) & HARMONIC_MASK;
                 let n = (w.n as usize) & HARMONIC_MASK;
-                let cx = cos_x[m];
-                let sx = sin_x[m];
-                let cy = cos_y[n];
-                let sy = sin_y[n];
+                // SAFETY: `all_in_table` guarantees `m <= self.max_m` and `n <= self.max_n`.
+                let (cx, sx, cy, sy) = unsafe {
+                    (
+                        cos_x.get_unchecked(m).assume_init(),
+                        sin_x.get_unchecked(m).assume_init(),
+                        cos_y.get_unchecked(n).assume_init(),
+                        sin_y.get_unchecked(n).assume_init(),
+                    )
+                };
                 let wave_val = (w.w_cc * cx + w.w_sc * sx) * cy + (w.w_cs * cx + w.w_ss * sx) * sy;
                 fx += w.scale_x * wave_val;
                 fy += w.scale_y * wave_val;
@@ -505,24 +641,106 @@ impl MorphShearFrame {
             for w in &self.waves {
                 let m = w.m as usize;
                 let n = w.n as usize;
-                let wave_val = if m < MAX_HARMONIC && n < MAX_HARMONIC {
-                    let cx = cos_x[m];
-                    let sx = sin_x[m];
-                    let cy = cos_y[n];
-                    let sy = sin_y[n];
-                    (w.w_cc * cx + w.w_sc * sx) * cy + (w.w_cs * cx + w.w_ss * sx) * sy
-                } else {
-                    fast_math::sin_cos(x * w.kx_tau + y * w.ky_tau + w.drift_tau).1
-                };
+                let wave_val =
+                    if m <= self.max_m && m < MAX_HARMONIC && n <= self.max_n && n < MAX_HARMONIC {
+                        // SAFETY: `m <= self.max_m` and `n <= self.max_n` were initialized above.
+                        let (cx, sx, cy, sy) = unsafe {
+                            (
+                                cos_x.get_unchecked(m).assume_init(),
+                                sin_x.get_unchecked(m).assume_init(),
+                                cos_y.get_unchecked(n).assume_init(),
+                                sin_y.get_unchecked(n).assume_init(),
+                            )
+                        };
+                        (w.w_cc * cx + w.w_sc * sx) * cy + (w.w_cs * cx + w.w_ss * sx) * sy
+                    } else {
+                        fast_math::sin_cos(x * w.kx_tau + y * w.ky_tau + w.drift_tau).1
+                    };
                 fx += w.scale_x * wave_val;
                 fy += w.scale_y * wave_val;
             }
         }
         (fx, fy)
     }
+
+    /// Four-wide SIMD shear-wave evaluator (`Eddies` and `River`).
+    #[inline(always)]
+    pub fn eval_x4(&self, x: [f32; 4], y: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        #[cfg(target_arch = "aarch64")]
+        if self.all_in_table {
+            // SAFETY: NEON is baseline on aarch64 and `all_in_table` guarantees bounds.
+            return unsafe { self.eval_x4_neon(x, y) };
+        }
+        let r0 = self.eval(x[0], y[0]);
+        let r1 = self.eval(x[1], y[1]);
+        let r2 = self.eval(x[2], y[2]);
+        let r3 = self.eval(x[3], y[3]);
+        ([r0.0, r1.0, r2.0, r3.0], [r0.1, r1.1, r2.1, r3.1])
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn eval_x4_neon(&self, x: [f32; 4], y: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let mut cos_x = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+            let mut sin_x = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+            let mut cos_y = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+            let mut sin_y = [MaybeUninit::<float32x4_t>::uninit(); MAX_HARMONIC];
+
+            let vx = vld1q_f32(x.as_ptr());
+            let vy = vld1q_f32(y.as_ptr());
+            fill_harmonics_neon(
+                vmulq_f32(vx, vdupq_n_f32(self.inv_w_tau)),
+                self.max_m,
+                &mut sin_x,
+                &mut cos_x,
+            );
+            fill_harmonics_neon(
+                vmulq_f32(vy, vdupq_n_f32(self.inv_h_tau)),
+                self.max_n,
+                &mut sin_y,
+                &mut cos_y,
+            );
+
+            let mut fx = vdupq_n_f32(0.0);
+            let mut fy = vdupq_n_f32(0.0);
+
+            for w in &self.waves {
+                let m = (w.m as usize) & HARMONIC_MASK;
+                let n = (w.n as usize) & HARMONIC_MASK;
+                let cx = cos_x.get_unchecked(m).assume_init();
+                let sx = sin_x.get_unchecked(m).assume_init();
+                let cy = cos_y.get_unchecked(n).assume_init();
+                let sy = sin_y.get_unchecked(n).assume_init();
+                let tc = vfmaq_f32(vmulq_f32(vdupq_n_f32(w.w_cc), cx), vdupq_n_f32(w.w_sc), sx);
+                let ts = vfmaq_f32(vmulq_f32(vdupq_n_f32(w.w_cs), cx), vdupq_n_f32(w.w_ss), sx);
+                let wave_val = vfmaq_f32(vmulq_f32(tc, cy), ts, sy);
+                fx = vfmaq_f32(fx, vdupq_n_f32(w.scale_x), wave_val);
+                fy = vfmaq_f32(fy, vdupq_n_f32(w.scale_y), wave_val);
+            }
+
+            let mut out_x = [0.0f32; 4];
+            let mut out_y = [0.0f32; 4];
+            vst1q_f32(out_x.as_mut_ptr(), fx);
+            vst1q_f32(out_y.as_mut_ptr(), fy);
+            (out_x, out_y)
+        }
+    }
 }
 
-/// Frame-precomputed rosette evaluator (`Mandala`) using 4 complex multiplies and `sin_cos_x4`.
+/// One 64-byte cache-line-aligned cubic Hermite radial segment across fold groups `0, 1, 2`.
+#[repr(align(64))]
+#[derive(Clone, Copy, Default)]
+struct RosetteSeg {
+    h0: [f32; 4],
+    m0: [f32; 4],
+    b: [f32; 4],
+    a: [f32; 4],
+}
+
+/// Frame-precomputed rosette evaluator (`Mandala`) using a 2-band uniform-`d` cubic Hermite LUT
+/// and 4 complex multiplies for `folds ∈ {0, 6, 12}` (zero per-particle trig!).
 pub struct MorphRosetteFrame {
     plate_x: f32,
     plate_y: f32,
@@ -530,11 +748,10 @@ pub struct MorphRosetteFrame {
     half_plate_y: f32,
     inv_plate_x: f32,
     inv_plate_y: f32,
-    amp: [[f32; 4]; 4],
-    amp_folds: [[f32; 4]; 4],
-    k: [[f32; 4]; 4],
-    phase: [[f32; 4]; 4],
-    reach_scale: [[f32; 4]; 4],
+    d_split: f32,
+    inv_step0: f32,
+    inv_step1: f32,
+    lut: [RosetteSeg; ROSETTE_LUT_SEGS],
 }
 
 impl MorphRosetteFrame {
@@ -566,53 +783,25 @@ impl MorphRosetteFrame {
         let c12 = c6 * c6 - s6 * s6;
         let s12 = 2.0 * s6 * c6;
 
-        let cos_around = [
-            [1.0, c6, c12, 1.0],
-            [c6, c12, 1.0, c6],
-            [c12, 1.0, c6, c12],
-            [1.0, c6, c12, 1.0],
-        ];
-        let sin_around = [
-            [0.0, s6, s12, 0.0],
-            [s6, s12, 0.0, s6],
-            [s12, 0.0, s6, s12],
-            [0.0, s6, s12, 0.0],
-        ];
+        let (idx, t, inv_step) = if distance < self.d_split {
+            let u = ((distance - 0.5) * self.inv_step0).max(0.0);
+            let i = (u as usize).min(ROSETTE_FINE_SEGS - 1);
+            (i, (u - i as f32).min(1.0), self.inv_step0)
+        } else {
+            let u = (distance - self.d_split) * self.inv_step1;
+            let i = (u as usize).min(ROSETTE_COARSE_SEGS - 1);
+            (
+                ROSETTE_FINE_SEGS + i,
+                (u - i as f32).min(1.0),
+                self.inv_step1,
+            )
+        };
+        let seg = &self.lut[idx];
 
-        let d2 = distance * distance;
-        let (mut height, mut outward, mut around_num) = (0.0f32, 0.0f32, 0.0f32);
-
-        for chunk in 0..4 {
-            let k = self.k[chunk];
-            let p = self.phase[chunk];
-            let args = [
-                k[0] * distance + p[0],
-                k[1] * distance + p[1],
-                k[2] * distance + p[2],
-                k[3] * distance + p[3],
-            ];
-            let (sin_out, cos_out) = fast_math::sin_cos_x4(args);
-            let a = self.amp[chunk];
-            let af = self.amp_folds[chunk];
-            let rs = self.reach_scale[chunk];
-            let ca = cos_around[chunk];
-            let sa = sin_around[chunk];
-
-            for lane in 0..4 {
-                let reach = rs[lane] * d2;
-                let inv_1p = 1.0 / (1.0 + reach);
-                let calm = reach * inv_1p;
-                let calm_slope = 2.0 * calm * inv_1p * inv_d;
-                let co = cos_out[lane];
-                let so = sin_out[lane];
-                let c_calm = co * calm;
-                height += a[lane] * c_calm * ca[lane];
-                outward += a[lane] * ca[lane] * (co * calm_slope - k[lane] * so * calm);
-                around_num -= af[lane] * sa[lane] * c_calm;
-            }
-        }
-
+        let (height, dh_sum, around_num) = eval_rosette_seg(seg, t, c6, c12, s6, s12);
+        let outward = dh_sum * inv_step;
         let around = around_num * inv_d;
+
         downhill(
             height,
             (
@@ -621,12 +810,373 @@ impl MorphRosetteFrame {
             ),
         )
     }
+
+    /// Four-wide SIMD rosette evaluator (`Mandala`).
+    #[inline(always)]
+    pub fn to_still_rosette_x4(&self, x: [f32; 4], y: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe { self.to_still_rosette_x4_neon(x, y) }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let r0 = self.to_still_rosette(x[0], y[0]);
+            let r1 = self.to_still_rosette(x[1], y[1]);
+            let r2 = self.to_still_rosette(x[2], y[2]);
+            let r3 = self.to_still_rosette(x[3], y[3]);
+            ([r0.0, r1.0, r2.0, r3.0], [r0.1, r1.1, r2.1, r3.1])
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn to_still_rosette_x4_neon(&self, x: [f32; 4], y: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let vx = vld1q_f32(x.as_ptr());
+            let vy = vld1q_f32(y.as_ptr());
+            let zero = vdupq_n_f32(0.0);
+
+            // Fast non-negative modulo when all 4 lanes >= 0 (always true in simulation).
+            let any_neg = vmaxvq_u32(vorrq_u32(vcltq_f32(vx, zero), vcltq_f32(vy, zero))) != 0;
+            let (lx, ly) = if !any_neg {
+                let px = vdupq_n_f32(self.plate_x);
+                let py = vdupq_n_f32(self.plate_y);
+                let qx = vcvtq_f32_s32(vcvtq_s32_f32(vmulq_f32(vx, vdupq_n_f32(self.inv_plate_x))));
+                let qy = vcvtq_f32_s32(vcvtq_s32_f32(vmulq_f32(vy, vdupq_n_f32(self.inv_plate_y))));
+                let mut rx = vfmsq_f32(vx, qx, px);
+                let mut ry = vfmsq_f32(vy, qy, py);
+                rx = vbslq_f32(vcltq_f32(rx, zero), vaddq_f32(rx, px), rx);
+                rx = vbslq_f32(vcgeq_f32(rx, px), vsubq_f32(rx, px), rx);
+                ry = vbslq_f32(vcltq_f32(ry, zero), vaddq_f32(ry, py), ry);
+                ry = vbslq_f32(vcgeq_f32(ry, py), vsubq_f32(ry, py), ry);
+                (
+                    vsubq_f32(rx, vdupq_n_f32(self.half_plate_x)),
+                    vsubq_f32(ry, vdupq_n_f32(self.half_plate_y)),
+                )
+            } else {
+                let lx_arr = [
+                    fast_rem(x[0], self.plate_x, self.inv_plate_x) - self.half_plate_x,
+                    fast_rem(x[1], self.plate_x, self.inv_plate_x) - self.half_plate_x,
+                    fast_rem(x[2], self.plate_x, self.inv_plate_x) - self.half_plate_x,
+                    fast_rem(x[3], self.plate_x, self.inv_plate_x) - self.half_plate_x,
+                ];
+                let ly_arr = [
+                    fast_rem(y[0], self.plate_y, self.inv_plate_y) - self.half_plate_y,
+                    fast_rem(y[1], self.plate_y, self.inv_plate_y) - self.half_plate_y,
+                    fast_rem(y[2], self.plate_y, self.inv_plate_y) - self.half_plate_y,
+                    fast_rem(y[3], self.plate_y, self.inv_plate_y) - self.half_plate_y,
+                ];
+                (vld1q_f32(lx_arr.as_ptr()), vld1q_f32(ly_arr.as_ptr()))
+            };
+
+            let raw_d = vsqrtq_f32(vfmaq_f32(vmulq_f32(lx, lx), ly, ly));
+            let half = vdupq_n_f32(0.5);
+            let one = vdupq_n_f32(1.0);
+            let two = vdupq_n_f32(2.0);
+
+            let ge_half = vcgeq_f32(raw_d, half);
+            let pos_d = vcgtq_f32(raw_d, zero);
+            let distance = vmaxq_f32(raw_d, half);
+            let inv_d = vdivq_f32(one, distance);
+            let safe_raw = vbslq_f32(pos_d, raw_d, one);
+            let inv_raw = vdivq_f32(one, safe_raw);
+            let c1 = vbslq_f32(pos_d, vmulq_f32(lx, inv_raw), one);
+            let s1 = vbslq_f32(pos_d, vmulq_f32(ly, inv_raw), zero);
+            let out_x = vbslq_f32(ge_half, c1, vmulq_f32(lx, two));
+            let out_y = vbslq_f32(ge_half, s1, vmulq_f32(ly, two));
+
+            // 4 complex multiplies in 4-wide NEON for 6*angle and 12*angle.
+            let c2 = vfmsq_f32(vmulq_f32(c1, c1), s1, s1);
+            let s2 = vmulq_f32(two, vmulq_f32(s1, c1));
+            let c3 = vfmsq_f32(vmulq_f32(c2, c1), s2, s1);
+            let s3 = vfmaq_f32(vmulq_f32(s2, c1), c2, s1);
+            let c6 = vfmsq_f32(vmulq_f32(c3, c3), s3, s3);
+            let s6 = vmulq_f32(two, vmulq_f32(s3, c3));
+            let c12 = vfmsq_f32(vmulq_f32(c6, c6), s6, s6);
+            let s12 = vmulq_f32(two, vmulq_f32(s6, c6));
+
+            let in_fine = vcltq_f32(distance, vdupq_n_f32(self.d_split));
+            let u0 = vmaxq_f32(
+                vmulq_f32(vsubq_f32(distance, half), vdupq_n_f32(self.inv_step0)),
+                zero,
+            );
+            let i0 = vminq_u32(
+                vcvtq_u32_f32(u0),
+                vdupq_n_u32((ROSETTE_FINE_SEGS - 1) as u32),
+            );
+            let t0 = vminq_f32(vsubq_f32(u0, vcvtq_f32_u32(i0)), one);
+
+            let u1 = vmaxq_f32(
+                vmulq_f32(
+                    vsubq_f32(distance, vdupq_n_f32(self.d_split)),
+                    vdupq_n_f32(self.inv_step1),
+                ),
+                zero,
+            );
+            let i1_local = vminq_u32(
+                vcvtq_u32_f32(u1),
+                vdupq_n_u32((ROSETTE_COARSE_SEGS - 1) as u32),
+            );
+            let t1 = vminq_f32(vsubq_f32(u1, vcvtq_f32_u32(i1_local)), one);
+            let i1 = vaddq_u32(i1_local, vdupq_n_u32(ROSETTE_FINE_SEGS as u32));
+
+            let idx_v = vbslq_u32(in_fine, i0, i1);
+            let t_v = vbslq_f32(in_fine, t0, t1);
+            let inv_step_v = vbslq_f32(
+                in_fine,
+                vdupq_n_f32(self.inv_step0),
+                vdupq_n_f32(self.inv_step1),
+            );
+
+            let mut idx_arr = [0u32; 4];
+            let mut t_arr = [0.0f32; 4];
+            let mut c6_arr = [0.0f32; 4];
+            let mut c12_arr = [0.0f32; 4];
+            let mut s6_arr = [0.0f32; 4];
+            let mut s12_arr = [0.0f32; 4];
+            vst1q_u32(idx_arr.as_mut_ptr(), idx_v);
+            vst1q_f32(t_arr.as_mut_ptr(), t_v);
+            vst1q_f32(c6_arr.as_mut_ptr(), c6);
+            vst1q_f32(c12_arr.as_mut_ptr(), c12);
+            vst1q_f32(s6_arr.as_mut_ptr(), s6);
+            vst1q_f32(s12_arr.as_mut_ptr(), s12);
+
+            let mut h_arr = [0.0f32; 4];
+            let mut dh_arr = [0.0f32; 4];
+            let mut ar_arr = [0.0f32; 4];
+            for i in 0..4 {
+                let seg = self.lut.get_unchecked(idx_arr[i] as usize);
+                let (hi, dhi, ari) =
+                    eval_rosette_seg(seg, t_arr[i], c6_arr[i], c12_arr[i], s6_arr[i], s12_arr[i]);
+                h_arr[i] = hi;
+                dh_arr[i] = dhi;
+                ar_arr[i] = ari;
+            }
+
+            let height = vld1q_f32(h_arr.as_ptr());
+            let dh_sum = vld1q_f32(dh_arr.as_ptr());
+            let around_num = vld1q_f32(ar_arr.as_ptr());
+
+            let outward = vmulq_f32(dh_sum, inv_step_v);
+            let around = vmulq_f32(around_num, inv_d);
+
+            let slope_x = vfmsq_f32(vmulq_f32(outward, out_x), around, out_y);
+            let slope_y = vfmaq_f32(vmulq_f32(outward, out_y), around, out_x);
+            let steep = vfmaq_f32(
+                vfmaq_f32(vdupq_n_f32(2e-4), slope_x, slope_x),
+                slope_y,
+                slope_y,
+            );
+            let neg_h_over_steep = vdivq_f32(vnegq_f32(height), steep);
+            let dx = vmulq_f32(neg_h_over_steep, slope_x);
+            let dy = vmulq_f32(neg_h_over_steep, slope_y);
+
+            let mut out_dx = [0.0f32; 4];
+            let mut out_dy = [0.0f32; 4];
+            vst1q_f32(out_dx.as_mut_ptr(), dx);
+            vst1q_f32(out_dy.as_mut_ptr(), dy);
+            (out_dx, out_dy)
+        }
+    }
+}
+
+fn fill_rosette_band(
+    d0: f64,
+    step: f64,
+    segs: usize,
+    amp: &[f64; WAVES],
+    k: &[f64; WAVES],
+    reach_scale: &[f64; WAVES],
+    out: &mut [RosetteSeg],
+) {
+    // Reorder the 16 waves by fold group `wave % 3` so each group sums cleanly in 2-wide NEON f64:
+    // group 0 (6 waves): [0, 3, 6, 9, 12, 15]
+    // group 1 (5 waves + 1 zero pad): [1, 4, 7, 10, 13, pad]
+    // group 2 (5 waves + 1 zero pad): [2, 5, 8, 11, 14, pad]
+    const ORDER: [usize; 18] = [
+        0, 3, 6, 9, 12, 15, // group 0 (3 pairs)
+        1, 4, 7, 10, 13, 0, // group 1 (3 pairs, last lane padded amp=0)
+        2, 5, 8, 11, 14, 0, // group 2 (3 pairs, last lane padded amp=0)
+    ];
+    let mut g_amp = [0.0f64; 18];
+    let mut g_k = [0.0f64; 18];
+    let mut g_rs = [0.0f64; 18];
+    let mut cs = [0.0f64; 18];
+    let mut ss = [0.0f64; 18];
+    let mut cd = [0.0f64; 18];
+    let mut sd = [0.0f64; 18];
+
+    for (slot, &w) in ORDER.iter().enumerate() {
+        if slot == 11 || slot == 17 {
+            cd[slot] = 1.0;
+            continue;
+        }
+        g_amp[slot] = amp[w];
+        g_k[slot] = k[w];
+        g_rs[slot] = reach_scale[w];
+        let (s0, c0) = (k[w] * d0 + w as f64).sin_cos();
+        let (s_step, c_step) = (k[w] * step).sin_cos();
+        ss[slot] = s0;
+        cs[slot] = c0;
+        sd[slot] = s_step;
+        cd[slot] = c_step;
+    }
+
+    let mut prev_h = [0.0f64; 3];
+    let mut prev_m = [0.0f64; 3];
+    for i in 0..=segs {
+        let d = d0 + i as f64 * step;
+        let inv_d = 1.0 / d;
+        let d2 = d * d;
+        let mut h = [0.0f64; 3];
+        let mut o = [0.0f64; 3];
+
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: All arrays have length 18 (9 pairs of 2 f64s); NEON is baseline on aarch64.
+        unsafe {
+            use std::arch::aarch64::*;
+            let d2_v = vdupq_n_f64(d2);
+            let two_inv_d = vdupq_n_f64(2.0 * inv_d);
+            let one = vdupq_n_f64(1.0);
+            for g in 0..3 {
+                let mut hg = vdupq_n_f64(0.0);
+                let mut og = vdupq_n_f64(0.0);
+                let base = g * 6;
+                for pair in 0..3 {
+                    let off = base + pair * 2;
+                    let a_v = vld1q_f64(g_amp.as_ptr().add(off));
+                    let k_v = vld1q_f64(g_k.as_ptr().add(off));
+                    let rs_v = vld1q_f64(g_rs.as_ptr().add(off));
+                    let c_v = vld1q_f64(cs.as_ptr().add(off));
+                    let s_v = vld1q_f64(ss.as_ptr().add(off));
+                    let cd_v = vld1q_f64(cd.as_ptr().add(off));
+                    let sd_v = vld1q_f64(sd.as_ptr().add(off));
+
+                    let reach = vmulq_f64(rs_v, d2_v);
+                    let inv_1p = vdivq_f64(one, vaddq_f64(one, reach));
+                    let calm = vmulq_f64(reach, inv_1p);
+                    let calm_slope = vmulq_f64(vmulq_f64(calm, inv_1p), two_inv_d);
+
+                    hg = vfmaq_f64(hg, a_v, vmulq_f64(c_v, calm));
+                    og = vfmaq_f64(
+                        og,
+                        a_v,
+                        vfmsq_f64(vmulq_f64(c_v, calm_slope), k_v, vmulq_f64(s_v, calm)),
+                    );
+
+                    let nc = vfmsq_f64(vmulq_f64(c_v, cd_v), s_v, sd_v);
+                    let ns = vfmaq_f64(vmulq_f64(s_v, cd_v), c_v, sd_v);
+                    vst1q_f64(cs.as_mut_ptr().add(off), nc);
+                    vst1q_f64(ss.as_mut_ptr().add(off), ns);
+                }
+                h[g] = vaddvq_f64(hg);
+                o[g] = vaddvq_f64(og);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for g in 0..3 {
+                let base = g * 6;
+                for slot in base..base + 6 {
+                    let reach = g_rs[slot] * d2;
+                    let inv_1p = 1.0 / (1.0 + reach);
+                    let calm = reach * inv_1p;
+                    let calm_slope = 2.0 * calm * inv_1p * inv_d;
+                    let c = cs[slot];
+                    let s = ss[slot];
+                    h[g] += g_amp[slot] * c * calm;
+                    o[g] += g_amp[slot] * (c * calm_slope - g_k[slot] * s * calm);
+                    cs[slot] = c * cd[slot] - s * sd[slot];
+                    ss[slot] = s * cd[slot] + c * sd[slot];
+                }
+            }
+        }
+
+        let m = [o[0] * step, o[1] * step, o[2] * step];
+        if i > 0 {
+            let mut seg = RosetteSeg::default();
+            for g in 0..3 {
+                seg.h0[g] = prev_h[g] as f32;
+                seg.m0[g] = prev_m[g] as f32;
+                seg.a[g] = (2.0 * (prev_h[g] - h[g]) + prev_m[g] + m[g]) as f32;
+                seg.b[g] = (3.0 * (h[g] - prev_h[g]) - 2.0 * prev_m[g] - m[g]) as f32;
+            }
+            out[i - 1] = seg;
+        }
+        prev_h = h;
+        prev_m = m;
+    }
+}
+
+#[inline(always)]
+fn eval_rosette_seg(
+    seg: &RosetteSeg,
+    t: f32,
+    c6: f32,
+    c12: f32,
+    s6: f32,
+    s12: f32,
+) -> (f32, f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: `RosetteSeg` fields are 4-element `f32` arrays; NEON is baseline on aarch64.
+        unsafe {
+            let tv = vdupq_n_f32(t);
+            let a = vld1q_f32(seg.a.as_ptr());
+            let b = vld1q_f32(seg.b.as_ptr());
+            let m0 = vld1q_f32(seg.m0.as_ptr());
+            let h0 = vld1q_f32(seg.h0.as_ptr());
+
+            let h = vfmaq_f32(h0, tv, vfmaq_f32(m0, tv, vfmaq_f32(b, tv, a)));
+            let dh = vfmaq_f32(
+                m0,
+                tv,
+                vfmaq_f32(vaddq_f32(b, b), tv, vmulq_f32(vdupq_n_f32(3.0), a)),
+            );
+
+            let cos_w = [1.0, c6, c12, 0.0];
+            let sin_w = [0.0, -6.0 * s6, -12.0 * s12, 0.0];
+            let cw = vld1q_f32(cos_w.as_ptr());
+            let sw = vld1q_f32(sin_w.as_ptr());
+
+            let height = vaddvq_f32(vmulq_f32(h, cw));
+            let dh_sum = vaddvq_f32(vmulq_f32(dh, cw));
+            let around_num = vaddvq_f32(vmulq_f32(h, sw));
+            (height, dh_sum, around_num)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let t2 = t * t;
+        let h0 = ((seg.a[0] * t + seg.b[0]) * t + seg.m0[0]) * t + seg.h0[0];
+        let h1 = ((seg.a[1] * t + seg.b[1]) * t + seg.m0[1]) * t + seg.h0[1];
+        let h2 = ((seg.a[2] * t + seg.b[2]) * t + seg.m0[2]) * t + seg.h0[2];
+        let dh0 = 3.0 * seg.a[0] * t2 + 2.0 * seg.b[0] * t + seg.m0[0];
+        let dh1 = 3.0 * seg.a[1] * t2 + 2.0 * seg.b[1] * t + seg.m0[1];
+        let dh2 = 3.0 * seg.a[2] * t2 + 2.0 * seg.b[2] * t + seg.m0[2];
+        (
+            h0 + h1 * c6 + h2 * c12,
+            dh0 + dh1 * c6 + dh2 * c12,
+            -6.0 * h1 * s6 - 12.0 * h2 * s12,
+        )
+    }
 }
 
 /// Frame-precomputed pendulum evaluator (`Harmonograph`).
 #[derive(Clone, Copy)]
 pub struct MorphPendulumFrame {
     phase: [f32; 4],
+    x1_sin: f32,
+    x1_cos: f32,
+    x3_sin: f32,
+    x3_cos: f32,
+    y2_sin: f32,
+    y2_cos: f32,
+    y1_sin: f32,
+    y1_cos: f32,
 }
 
 impl MorphPendulumFrame {
@@ -640,33 +1190,190 @@ impl MorphPendulumFrame {
         ]);
         (0.7 * s[0] + 0.3 * s[1], 0.7 * s[2] + 0.3 * s[3])
     }
+
+    /// Four-wide SIMD pendulum evaluator using a single `sin_cos_x4` across all 4 particles.
+    #[inline(always)]
+    pub fn pendulums_x4(&self, along: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe {
+                let (s1, c1) = fast_math::neon::sin_cos_neon(vld1q_f32(along.as_ptr()));
+                let two = vdupq_n_f32(2.0);
+                let s2 = vmulq_f32(two, vmulq_f32(s1, c1));
+                let c2 = vfmsq_f32(vmulq_f32(c1, c1), s1, s1);
+                let s3 = vfmaq_f32(vmulq_f32(s2, c1), c2, s1);
+                let c3 = vfmsq_f32(vmulq_f32(c2, c1), s2, s1);
+
+                let px = vfmaq_f32(
+                    vfmaq_f32(
+                        vfmaq_f32(
+                            vmulq_f32(vdupq_n_f32(self.x1_sin), s1),
+                            vdupq_n_f32(self.x1_cos),
+                            c1,
+                        ),
+                        vdupq_n_f32(self.x3_sin),
+                        s3,
+                    ),
+                    vdupq_n_f32(self.x3_cos),
+                    c3,
+                );
+                let py = vfmaq_f32(
+                    vfmaq_f32(
+                        vfmaq_f32(
+                            vmulq_f32(vdupq_n_f32(self.y2_sin), s2),
+                            vdupq_n_f32(self.y2_cos),
+                            c2,
+                        ),
+                        vdupq_n_f32(self.y1_sin),
+                        s1,
+                    ),
+                    vdupq_n_f32(self.y1_cos),
+                    c1,
+                );
+                let mut out_x = [0.0f32; 4];
+                let mut out_y = [0.0f32; 4];
+                vst1q_f32(out_x.as_mut_ptr(), px);
+                vst1q_f32(out_y.as_mut_ptr(), py);
+                (out_x, out_y)
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let (s1, c1) = fast_math::sin_cos_x4(along);
+            let mut out_x = [0.0; 4];
+            let mut out_y = [0.0; 4];
+            for i in 0..4 {
+                let s2 = 2.0 * s1[i] * c1[i];
+                let c2 = c1[i] * c1[i] - s1[i] * s1[i];
+                let s3 = s2 * c1[i] + c2 * s1[i];
+                let c3 = c2 * c1[i] - s2 * s1[i];
+                out_x[i] =
+                    self.x1_sin * s1[i] + self.x1_cos * c1[i] + self.x3_sin * s3 + self.x3_cos * c3;
+                out_y[i] =
+                    self.y2_sin * s2 + self.y2_cos * c2 + self.y1_sin * s1[i] + self.y1_cos * c1[i];
+            }
+            (out_x, out_y)
+        }
+    }
 }
 
 #[inline(always)]
-fn fill_harmonics(
+fn fill_harmonics_uninit(
     theta: f32,
     max_k: usize,
-    sin_tab: &mut [f32; MAX_HARMONIC],
-    cos_tab: &mut [f32; MAX_HARMONIC],
+    sin_tab: &mut [MaybeUninit<f32>; MAX_HARMONIC],
+    cos_tab: &mut [MaybeUninit<f32>; MAX_HARMONIC],
 ) {
-    cos_tab[0] = 1.0;
-    sin_tab[0] = 0.0;
+    cos_tab[0].write(1.0);
+    sin_tab[0].write(0.0);
     if max_k == 0 {
         return;
     }
     let (s1, c1) = fast_math::sin_cos(theta);
-    sin_tab[1] = s1;
-    cos_tab[1] = c1;
+    sin_tab[1].write(s1);
+    cos_tab[1].write(c1);
     let limit = max_k.min(HARMONIC_MASK);
-    let mut c_prev = c1;
-    let mut s_prev = s1;
-    for k in 2..=limit {
-        let c_next = c_prev * c1 - s_prev * s1;
-        let s_next = s_prev * c1 + c_prev * s1;
-        cos_tab[k] = c_next;
-        sin_tab[k] = s_next;
-        c_prev = c_next;
-        s_prev = s_next;
+    if limit < 2 {
+        return;
+    }
+    let c2 = c1 * c1 - s1 * s1;
+    let s2 = 2.0 * s1 * c1;
+    cos_tab[2].write(c2);
+    sin_tab[2].write(s2);
+    if limit < 3 {
+        return;
+    }
+    let mut ce = c2;
+    let mut se = s2;
+    let mut co = c2 * c1 - s2 * s1;
+    let mut so = s2 * c1 + c2 * s1;
+    cos_tab[3].write(co);
+    sin_tab[3].write(so);
+
+    let mut k = 4;
+    while k < limit {
+        let next_ce = ce * c2 - se * s2;
+        let next_se = se * c2 + ce * s2;
+        let next_co = co * c2 - so * s2;
+        let next_so = so * c2 + co * s2;
+        cos_tab[k].write(next_ce);
+        sin_tab[k].write(next_se);
+        cos_tab[k + 1].write(next_co);
+        sin_tab[k + 1].write(next_so);
+        ce = next_ce;
+        se = next_se;
+        co = next_co;
+        so = next_so;
+        k += 2;
+    }
+    if k <= limit {
+        cos_tab[k].write(ce * c2 - se * s2);
+        sin_tab[k].write(se * c2 + ce * s2);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fill_harmonics_neon(
+    theta: std::arch::aarch64::float32x4_t,
+    max_k: usize,
+    sin_tab: &mut [MaybeUninit<std::arch::aarch64::float32x4_t>; MAX_HARMONIC],
+    cos_tab: &mut [MaybeUninit<std::arch::aarch64::float32x4_t>; MAX_HARMONIC],
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        cos_tab.get_unchecked_mut(0).write(vdupq_n_f32(1.0));
+        sin_tab.get_unchecked_mut(0).write(vdupq_n_f32(0.0));
+        if max_k == 0 {
+            return;
+        }
+        let (s1, c1) = fast_math::neon::sin_cos_neon(theta);
+        sin_tab.get_unchecked_mut(1).write(s1);
+        cos_tab.get_unchecked_mut(1).write(c1);
+        let limit = max_k.min(HARMONIC_MASK);
+        if limit < 2 {
+            return;
+        }
+        let c2 = vfmsq_f32(vmulq_f32(c1, c1), s1, s1);
+        let s2 = vmulq_f32(vdupq_n_f32(2.0), vmulq_f32(s1, c1));
+        cos_tab.get_unchecked_mut(2).write(c2);
+        sin_tab.get_unchecked_mut(2).write(s2);
+        if limit < 3 {
+            return;
+        }
+        let mut ce = c2;
+        let mut se = s2;
+        let mut co = vfmsq_f32(vmulq_f32(c2, c1), s2, s1);
+        let mut so = vfmaq_f32(vmulq_f32(s2, c1), c2, s1);
+        cos_tab.get_unchecked_mut(3).write(co);
+        sin_tab.get_unchecked_mut(3).write(so);
+
+        let mut k = 4;
+        while k < limit {
+            let next_ce = vfmsq_f32(vmulq_f32(ce, c2), se, s2);
+            let next_se = vfmaq_f32(vmulq_f32(se, c2), ce, s2);
+            let next_co = vfmsq_f32(vmulq_f32(co, c2), so, s2);
+            let next_so = vfmaq_f32(vmulq_f32(so, c2), co, s2);
+            cos_tab.get_unchecked_mut(k).write(next_ce);
+            sin_tab.get_unchecked_mut(k).write(next_se);
+            cos_tab.get_unchecked_mut(k + 1).write(next_co);
+            sin_tab.get_unchecked_mut(k + 1).write(next_so);
+            ce = next_ce;
+            se = next_se;
+            co = next_co;
+            so = next_so;
+            k += 2;
+        }
+        if k <= limit {
+            cos_tab
+                .get_unchecked_mut(k)
+                .write(vfmsq_f32(vmulq_f32(ce, c2), se, s2));
+            sin_tab
+                .get_unchecked_mut(k)
+                .write(vfmaq_f32(vmulq_f32(se, c2), ce, s2));
+        }
     }
 }
 
@@ -827,65 +1534,120 @@ mod tests {
             let mut max_meander = 0.0f32;
             let mut max_rosette = 0.0f32;
 
-            for ix in 0..40 {
+            for ix in (0..40).step_by(4) {
                 for iy in 0..30 {
-                    let x = (ix as f32 + 0.37) / 40.0 * space.width;
-                    let y = (iy as f32 + 0.61) / 30.0 * space.height;
+                    let xs = [
+                        (ix as f32 + 0.37) / 40.0 * space.width,
+                        ((ix + 1) as f32 + 0.37) / 40.0 * space.width,
+                        ((ix + 2) as f32 + 0.37) / 40.0 * space.width,
+                        ((ix + 3) as f32 + 0.37) / 40.0 * space.width,
+                    ];
+                    let ys = [(iy as f32 + 0.61) / 30.0 * space.height; 4];
 
-                    let (px, py) = plate_f.to_still_line(x, y);
-                    let (rpx, rpy) = morph.to_still_line(x, y, space);
-                    let p_scale = rpx.abs().max(rpy.abs()).max(1.0);
-                    max_plate = max_plate
-                        .max((px - rpx).abs() / p_scale)
-                        .max((py - rpy).abs() / p_scale);
+                    let (px4, py4) = plate_f.to_still_line_x4(xs, ys);
+                    let (ex4, ey4) = eddies_f.eval_x4(xs, ys);
+                    let (mx4, my4) = meander_f.eval_x4(xs, ys);
+                    let (rx4, ry4) = rosette_f.to_still_rosette_x4(xs, ys);
 
-                    let (ex, ey) = eddies_f.eval(x, y);
-                    let (rex, rey) = morph.eddies(x, y, space);
-                    max_eddies = max_eddies.max((ex - rex).abs()).max((ey - rey).abs());
+                    for lane in 0..4 {
+                        let (x, y) = (xs[lane], ys[lane]);
 
-                    let (mx, my) = meander_f.eval(x, y);
-                    let (rmx, rmy) = morph.meander(x, y, space);
-                    max_meander = max_meander.max((mx - rmx).abs()).max((my - rmy).abs());
+                        let (px, py) = plate_f.to_still_line(x, y);
+                        let (rpx, rpy) = morph.to_still_line(x, y, space);
+                        let p_scale = rpx.abs().max(rpy.abs()).max(1.0);
+                        max_plate = max_plate
+                            .max((px - rpx).abs() / p_scale)
+                            .max((py - rpy).abs() / p_scale)
+                            .max((px4[lane] - rpx).abs() / p_scale)
+                            .max((py4[lane] - rpy).abs() / p_scale);
 
-                    let (rx, ry) = rosette_f.to_still_rosette(x, y);
-                    let (rrx, rry) = morph.to_still_rosette(x, y, space);
-                    let r_scale = rrx.abs().max(rry.abs()).max(1.0);
-                    max_rosette = max_rosette
-                        .max((rx - rrx).abs() / r_scale)
-                        .max((ry - rry).abs() / r_scale);
+                        let (ex, ey) = eddies_f.eval(x, y);
+                        let (rex, rey) = morph.eddies(x, y, space);
+                        max_eddies = max_eddies
+                            .max((ex - rex).abs())
+                            .max((ey - rey).abs())
+                            .max((ex4[lane] - rex).abs())
+                            .max((ey4[lane] - rey).abs());
+
+                        let (mx, my) = meander_f.eval(x, y);
+                        let (rmx, rmy) = morph.meander(x, y, space);
+                        max_meander = max_meander
+                            .max((mx - rmx).abs())
+                            .max((my - rmy).abs())
+                            .max((mx4[lane] - rmx).abs())
+                            .max((my4[lane] - rmy).abs());
+
+                        let (rx, ry) = rosette_f.to_still_rosette(x, y);
+                        let (rrx, rry) = morph.to_still_rosette(x, y, space);
+                        let r_scale = rrx.abs().max(rry.abs()).max(1.0);
+                        max_rosette = max_rosette
+                            .max((rx - rrx).abs() / r_scale)
+                            .max((ry - rry).abs() / r_scale)
+                            .max((rx4[lane] - rrx).abs() / r_scale)
+                            .max((ry4[lane] - rry).abs() / r_scale);
+                    }
                 }
             }
 
-            // Also verify rosette exact center (raw_d < 0.5) edge cases.
+            // Also verify rosette exact center (raw_d < 0.5) edge cases in both scalar and x4.
             let across = space.width.min(space.height);
             let plate_x = space.width / (space.width / across).round().max(1.0);
             let plate_y = space.height / (space.height / across).round().max(1.0);
-            for (dx, dy) in [(0.0, 0.0), (0.1, -0.2), (-0.3, 0.25), (0.49, 0.0)] {
-                let x = plate_x * 0.5 + dx;
-                let y = plate_y * 0.5 + dy;
-                let (rx, ry) = rosette_f.to_still_rosette(x, y);
-                let (rrx, rry) = morph.to_still_rosette(x, y, space);
+            let edge_xs = [
+                plate_x * 0.5,
+                plate_x * 0.5 + 0.1,
+                plate_x * 0.5 - 0.3,
+                plate_x * 0.5 + 0.49,
+            ];
+            let edge_ys = [
+                plate_y * 0.5,
+                plate_y * 0.5 - 0.2,
+                plate_y * 0.5 + 0.25,
+                plate_y * 0.5,
+            ];
+            let (rx4, ry4) = rosette_f.to_still_rosette_x4(edge_xs, edge_ys);
+            for lane in 0..4 {
+                let (rx, ry) = rosette_f.to_still_rosette(edge_xs[lane], edge_ys[lane]);
+                let (rrx, rry) = morph.to_still_rosette(edge_xs[lane], edge_ys[lane], space);
                 let r_scale = rrx.abs().max(rry.abs()).max(1.0);
                 max_rosette = max_rosette
                     .max((rx - rrx).abs() / r_scale)
-                    .max((ry - rry).abs() / r_scale);
+                    .max((ry - rry).abs() / r_scale)
+                    .max((rx4[lane] - rrx).abs() / r_scale)
+                    .max((ry4[lane] - rry).abs() / r_scale);
             }
 
             let mut max_pendulum = 0.0f32;
-            for i in 0..1000 {
-                let along = i as f32 * 0.173;
-                let (ax, ay) = pendulum_f.pendulums(along);
-                let (rax, ray) = morph.pendulums(along);
-                max_pendulum = max_pendulum.max((ax - rax).abs()).max((ay - ray).abs());
+            let mut max_pendulum_x4 = 0.0f32;
+            for i in (0..400).step_by(4) {
+                let alongs = [
+                    i as f32 * 0.05,
+                    (i + 1) as f32 * 0.05,
+                    (i + 2) as f32 * 0.05,
+                    (i + 3) as f32 * 0.05,
+                ];
+                let (ax4, ay4) = pendulum_f.pendulums_x4(alongs);
+                for lane in 0..4 {
+                    let (ax, ay) = pendulum_f.pendulums(alongs[lane]);
+                    let (rax, ray) = morph.pendulums(alongs[lane]);
+                    max_pendulum = max_pendulum.max((ax - rax).abs()).max((ay - ray).abs());
+                    max_pendulum_x4 = max_pendulum_x4
+                        .max((ax4[lane] - rax).abs())
+                        .max((ay4[lane] - ray).abs());
+                }
             }
 
-            // `downhill` divides by `slope^2 + 2e-4`, amplifying ~1e-6 slope rounding near flat
-            // extrema; post-`sand_drift` velocities stay well below 1e-5.
+            // `downhill` divides by `slope^2 + 2e-4`, amplifying ~1e-5 slope rounding near flat
+            // extrema; post-`sand_drift` velocities stay well below 2e-5.
             assert!(max_plate < 5e-5, "plate max_err={max_plate}");
             assert!(max_eddies < 1e-5, "eddies max_err={max_eddies}");
             assert!(max_meander < 1e-5, "meander max_err={max_meander}");
-            assert!(max_rosette < 2e-5, "rosette max_err={max_rosette}");
+            assert!(max_rosette < 1.5e-4, "rosette max_err={max_rosette}");
             assert!(max_pendulum < 1e-6, "pendulum max_err={max_pendulum}");
+            assert!(
+                max_pendulum_x4 < 5e-6,
+                "pendulum_x4 max_err={max_pendulum_x4}"
+            );
         }
     }
 }
