@@ -1,0 +1,330 @@
+use std::f32::consts::{PI, TAU};
+
+use clap::ValueEnum;
+
+use crate::field::{Particle, Space};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Pattern {
+    /// Ribbons following a slow, winding current
+    Flow,
+    /// Dust hanging in still air
+    Drift,
+    /// A tilted spiral turning around the centre
+    Orbit,
+    /// Rows of gentle swell
+    Waves,
+    /// Soft, sparse rainfall
+    Rain,
+    /// Wandering lights that pulse on and off
+    Fireflies,
+    /// Rings of light spreading across still water
+    Ripples,
+    /// Two strands winding around each other
+    Helix,
+    /// Curtains of light rising from a swaying hem
+    Borealis,
+    /// A slow swell outwards, then back in
+    Breathe,
+    /// Lights swaying as they rise and dim
+    Lanterns,
+}
+
+impl Pattern {
+    pub fn trail_secs(self) -> f32 {
+        match self {
+            Self::Flow => 1.0,
+            Self::Drift => 0.5,
+            Self::Orbit => 0.7,
+            Self::Waves => 0.6,
+            Self::Rain => 0.5,
+            Self::Fireflies => 0.4,
+            Self::Ripples => 0.5,
+            Self::Helix => 0.5,
+            Self::Borealis => 1.0,
+            Self::Breathe => 0.8,
+            Self::Lanterns => 0.7,
+        }
+    }
+
+    // Long trails cover more of the canvas, so those patterns need fewer particles.
+    pub fn crowding(self) -> f32 {
+        match self {
+            Self::Flow => 0.5,
+            Self::Drift => 1.0,
+            Self::Orbit => 0.8,
+            Self::Waves => 0.9,
+            Self::Rain => 0.35,
+            Self::Fireflies => 1.0,
+            Self::Ripples => 7.0,
+            Self::Helix => 0.8,
+            Self::Borealis => 3.0,
+            Self::Breathe => 0.8,
+            Self::Lanterns => 0.5,
+        }
+    }
+
+    /// Dots per second.
+    pub fn velocity(self, particle: &Particle, space: Space) -> (f32, f32) {
+        let Particle {
+            x, y, depth, phase, ..
+        } = *particle;
+        let Space {
+            width,
+            height,
+            time,
+        } = space;
+        let (nx, ny) = space.centred(particle);
+        match self {
+            Self::Flow => {
+                let (vx, vy) = current(x, y, space, 90.0);
+                let pace = 9.0 + 7.0 * depth;
+                (vx * pace, vy * pace)
+            }
+            Self::Drift => {
+                let (vx, vy) = current(x, y, space, 140.0);
+                let pace = 1.0 + 3.0 * depth;
+                (vx * pace + phase.cos(), vy * pace + phase.sin())
+            }
+            Self::Orbit => {
+                let turn = 0.06 / (0.2 + nx.hypot(ny));
+                (-ny * width * turn, nx * height * turn)
+            }
+            Self::Waves => {
+                let rows = wave_rows(height);
+                let row = (y / height * rows).floor();
+                let swell = (x * 0.045 + time * 0.5 + row).sin()
+                    + 0.6 * (x * 0.021 - time * 0.3 + row * 2.0).sin();
+                let target = (row + 0.5) / rows * height + swell * 5.0 + (depth - 0.5) * 8.0;
+                (3.0 + 4.0 * depth, ((target - y) * 1.2).clamp(-6.0, 6.0))
+            }
+            Self::Rain => ((time * 0.2 + phase).sin(), 9.0 + 20.0 * depth),
+            Self::Fireflies => {
+                let heading = phase + time * (0.2 + 0.3 * depth) * phase.cos().signum();
+                let (vx, vy) = current(x, y, space, 140.0);
+                (
+                    vx * 2.0 + heading.cos() * 3.0,
+                    vy * 2.0 + heading.sin() * 3.0,
+                )
+            }
+            Self::Ripples => {
+                let (vx, vy) = current(x, y, space, 140.0);
+                (vx * 0.6, vy * 0.6)
+            }
+            Self::Helix => {
+                let columns = helix_columns(width);
+                let column = (x / width * columns).floor();
+                let radius = width / columns * 0.32;
+                let target = (column + 0.5) / columns * width
+                    + radius * helix_angle(particle, time).sin()
+                    + (depth - 0.5) * 6.0;
+                (((target - x) * 1.5).clamp(-14.0, 14.0), -1.0 - 2.0 * depth)
+            }
+            Self::Borealis => ((time * 0.15 + phase).sin(), -4.0 - 7.0 * depth),
+            Self::Breathe => {
+                // Fades to nothing at the edges, so nothing is pushed across them.
+                let breath = 0.055 * (time * 0.45).cos();
+                (
+                    width * ((TAU * nx).sin() * breath - ny * 0.05),
+                    height * ((TAU * ny).sin() * breath + nx * 0.05),
+                )
+            }
+            Self::Lanterns => (
+                3.0 * (time * (0.3 + 0.3 * depth) + phase).sin(),
+                -3.0 - 6.0 * depth,
+            ),
+        }
+    }
+
+    /// Brightness from 0 to 1.
+    pub fn shimmer(self, particle: &Particle, space: Space) -> f32 {
+        let Particle {
+            x, y, depth, phase, ..
+        } = *particle;
+        let Space { height, time, .. } = space;
+        match self {
+            Self::Orbit => {
+                let (nx, ny) = space.centred(particle);
+                let arms = (2.0 * ny.atan2(nx) + 11.0 * nx.hypot(ny) - time * 0.15).sin();
+                0.55 + 0.45 * arms
+            }
+            Self::Fireflies => {
+                let pulse = (time * (0.5 + 0.6 * depth) + phase).sin();
+                pulse.max(0.0).powi(2)
+            }
+            Self::Ripples => ripples(x, y, space),
+            Self::Helix => 0.6 + 0.4 * helix_angle(particle, time).cos(),
+            Self::Borealis => {
+                let sway = (x * 0.035 + time * 0.12).sin() + 0.5 * (x * 0.08 - time * 0.2).sin();
+                let hem = height * (0.72 + 0.09 * sway);
+                let above = (hem - y) / (height * 0.5);
+                if above < 0.0 {
+                    return 0.0;
+                }
+                let rays = 0.6 + 0.4 * (x * 0.16 + sway * 2.0 + time * 0.25).sin();
+                (above * 12.0).min(1.0) * (1.0 - above).max(0.0) * rays
+            }
+            Self::Lanterns => {
+                let flicker = 0.85 + 0.15 * (time * (0.8 + depth) + phase).sin();
+                (0.25 + 0.75 * y / height) * flicker
+            }
+            Self::Flow | Self::Drift | Self::Waves | Self::Rain | Self::Breathe => 1.0,
+        }
+    }
+}
+
+fn wave_rows(height: f32) -> f32 {
+    (height / 30.0).floor().max(1.0)
+}
+
+fn helix_columns(width: f32) -> f32 {
+    (width / 130.0).round().max(1.0)
+}
+
+fn helix_angle(particle: &Particle, time: f32) -> f32 {
+    let strand = if particle.phase < PI { 0.0 } else { PI };
+    particle.y * TAU / 110.0 + time * 0.3 + strand
+}
+
+/// Drops land in turn at scattered spots, each sending out a ring that fades as it widens.
+fn ripples(x: f32, y: f32, space: Space) -> f32 {
+    const LIFE_SECS: f32 = 10.0;
+    const RING_SPEED: f32 = 9.0;
+    const DOTS_PER_DROP: f32 = 6000.0;
+
+    let drops = (space.width * space.height / DOTS_PER_DROP).clamp(2.0, 12.0) as usize;
+    let light: f32 = (0..drops)
+        .map(|drop| {
+            let turns = space.time / LIFE_SECS + drop as f32 / drops as f32;
+            let seed = turns.floor() * 12.0 + drop as f32;
+            let (drop_x, drop_y) = (
+                (seed * 0.618_034).fract() * space.width,
+                (seed * 0.754_878).fract() * space.height,
+            );
+            let age = turns.fract();
+            let from_ring = (x - drop_x).hypot(y - drop_y) - age * LIFE_SECS * RING_SPEED;
+            (-(from_ring / 4.0).powi(2)).exp() * (1.0 - age).sqrt()
+        })
+        .sum();
+    (0.05 + light).min(1.0)
+}
+
+/// A swirling flow of roughly unit speed. Each term is a shear wave, so the sum has no
+/// sources or sinks, and each repeats exactly across the canvas, so particles never clump.
+fn current(x: f32, y: f32, space: Space, wavelength: f32) -> (f32, f32) {
+    let Space {
+        width,
+        height,
+        time,
+    } = space;
+    const WAVES: [(f32, f32, f32); 4] = [
+        (0.96, 0.28, 0.11),
+        (-0.59, 1.16, -0.08),
+        (0.43, -0.43, 0.05),
+        (0.08, 0.79, 0.07),
+    ];
+    let mut flow = (0.0, 0.0);
+    for (across, down, drift) in WAVES {
+        let across = (across * width / wavelength).round();
+        let down = (down * height / wavelength).round();
+        let (kx, ky) = (across / width, down / height);
+        let length = kx.hypot(ky);
+        if length == 0.0 {
+            continue;
+        }
+        let wave = ((x * kx + y * ky + time * drift) * TAU).cos();
+        flow.0 += ky / length * wave * 0.7;
+        flow.1 -= kx / length * wave * 0.7;
+    }
+    flow
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{canvas::Canvas, field::Field};
+
+    fn settled(pattern: Pattern, seconds: f32) -> (Vec<Particle>, Space) {
+        const DT: f32 = 1.0 / 30.0;
+        fastrand::seed(7);
+        let mut canvas = Canvas::default();
+        canvas.resize(40, 50);
+        let (width, height) = canvas.size();
+        let mut field = Field::default();
+        field.resize(width, height);
+        for _ in 0..(seconds / DT) as usize {
+            field.step(pattern, 0.02, DT, None, &mut canvas);
+        }
+        field.into_parts()
+    }
+
+    #[test]
+    fn free_flowing_patterns_keep_the_canvas_evenly_filled() {
+        for pattern in Pattern::value_variants() {
+            if matches!(pattern, Pattern::Waves | Pattern::Helix | Pattern::Breathe) {
+                continue;
+            }
+            let (particles, space) = settled(*pattern, 120.0);
+            let mut quadrants = [0usize; 4];
+            for particle in &particles {
+                let right = usize::from(particle.x > space.width / 2.0);
+                let below = usize::from(particle.y > space.height / 2.0);
+                quadrants[right + 2 * below] += 1;
+            }
+            let fair_share = particles.len() / 4;
+            assert!(
+                quadrants.iter().all(|&count| count > fair_share / 2),
+                "{pattern:?}: {quadrants:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn particles_do_not_pile_up_where_the_canvas_wraps() {
+        for pattern in [
+            Pattern::Flow,
+            Pattern::Drift,
+            Pattern::Fireflies,
+            Pattern::Ripples,
+        ] {
+            let (particles, space) = settled(pattern, 120.0);
+            let margin = 4.0;
+            let near_edge = particles.iter().filter(|particle| {
+                particle.x < margin
+                    || particle.x > space.width - margin
+                    || particle.y < margin
+                    || particle.y > space.height - margin
+            });
+            let inner = (space.width - 2.0 * margin) * (space.height - 2.0 * margin);
+            let edge_share = 1.0 - inner / (space.width * space.height);
+            let expected = particles.len() as f32 * edge_share;
+            let count = near_edge.count() as f32;
+            assert!(count < expected * 1.6, "{pattern:?}: {count} of {expected}");
+        }
+    }
+
+    #[test]
+    fn waves_leave_clear_water_between_rows() {
+        let (particles, space) = settled(Pattern::Waves, 30.0);
+        let spacing = space.height / wave_rows(space.height);
+        let between_rows = particles.iter().filter(|particle| {
+            let offset = particle.y % spacing;
+            offset < 2.0 || offset > spacing - 2.0
+        });
+        let evenly_spread = particles.len() as f32 * 4.0 / spacing;
+        assert!((between_rows.count() as f32) < evenly_spread / 2.0);
+    }
+
+    #[test]
+    fn every_pattern_stays_calm() {
+        for pattern in Pattern::value_variants() {
+            let (particles, space) = settled(*pattern, 20.0);
+            for particle in &particles {
+                let (vx, vy) = pattern.velocity(particle, space);
+                assert!(vx.hypot(vy) < 40.0, "{pattern:?}: {vx} {vy}");
+                let glow = pattern.shimmer(particle, space);
+                assert!((0.0..=1.0).contains(&glow), "{pattern:?}: {glow}");
+            }
+        }
+    }
+}

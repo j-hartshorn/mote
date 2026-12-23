@@ -1,6 +1,7 @@
 mod canvas;
 mod field;
 mod palette;
+mod pattern;
 mod sound;
 
 use std::{
@@ -22,7 +23,7 @@ use ratatui::{
     text::Text,
 };
 
-use crate::{canvas::Canvas, field::Field, field::Pattern, palette::Palette, sound::Listener};
+use crate::{canvas::Canvas, field::Field, palette::Palette, pattern::Pattern, sound::Listener};
 
 const SPEEDS: [f32; 7] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
 const COVERAGES: [f32; 5] = [0.003, 0.006, 0.012, 0.02, 0.035];
@@ -273,7 +274,7 @@ mod tests {
     fn patterns_cycle_both_ways() {
         let mut app = app();
         press(&mut app, KeyCode::Char('P'));
-        assert_eq!(app.pattern, Pattern::Fireflies);
+        assert_eq!(app.pattern, Pattern::Lanterns);
         press(&mut app, KeyCode::Char('p'));
         assert_eq!(app.pattern, Pattern::Flow);
     }

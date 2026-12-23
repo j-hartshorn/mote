@@ -24,7 +24,7 @@ mote --sound
 | `?` | Show the keys |
 | `q` or `Esc` | Quit |
 
-**Patterns:** flow, drift, orbit, waves, rain, fireflies
+**Patterns:** flow, drift, orbit, waves, rain, fireflies, ripples, helix, borealis, breathe, lanterns
 
 **Colours:** aurora, ocean, dusk, ember, forest, sakura, sand, moon
 
