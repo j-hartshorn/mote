@@ -35,7 +35,7 @@ mote --sound
 
 **Incense:** a thread of smoke that breaks into curls. Loud moments leave the stick as brighter smoke and ride up with it.
 
-**Colours:** aurora, ocean, dusk, ember, forest, sakura, sand, moon, garnet, nebula, patina
+**Colours:** aurora, ocean, dusk, ember, forest, sakura, sand, moon, garnet, nebula, patina, rainbow, peacock, reef, vapour
 
 ## Sound
 
