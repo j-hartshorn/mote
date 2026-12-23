@@ -160,20 +160,30 @@ impl Harness {
             &mut self.canvas,
         );
         self.canvas.settle(black_box(DT), pattern.trail_secs());
-        self.renderer.draw_canvas(&self.canvas, black_box(palette));
         match overlay {
-            OverlayMode::None => {}
-            OverlayMode::NoticeHelp => self.renderer.draw_notice(HELP),
+            OverlayMode::None => {
+                self.renderer
+                    .render_canvas(&self.canvas, black_box(palette))
+                    .expect("renderer render_canvas");
+            }
+            OverlayMode::NoticeHelp => {
+                self.renderer.draw_canvas(&self.canvas, black_box(palette));
+                self.renderer.draw_notice(HELP);
+                self.renderer.flush().expect("renderer flush");
+            }
             OverlayMode::MenuPattern => {
+                self.renderer.draw_canvas(&self.canvas, black_box(palette));
                 self.renderer
                     .draw_menu(Menu::Pattern(Pattern::Flow), pattern, palette);
+                self.renderer.flush().expect("renderer flush");
             }
             OverlayMode::MenuPalette => {
+                self.renderer.draw_canvas(&self.canvas, black_box(palette));
                 self.renderer
                     .draw_menu(Menu::Palette(Palette::Aurora), pattern, palette);
+                self.renderer.flush().expect("renderer flush");
             }
         }
-        self.renderer.flush().expect("renderer flush");
 
         self.frame_index += 1;
 
@@ -208,27 +218,44 @@ impl Harness {
         let t1 = Instant::now();
         self.canvas.settle(black_box(DT), pattern.trail_secs());
         let t2 = Instant::now();
-        self.renderer.draw_canvas(&self.canvas, black_box(palette));
-        match overlay {
-            OverlayMode::None => {}
-            OverlayMode::NoticeHelp => self.renderer.draw_notice(HELP),
+        let (draw_dur, flush_dur) = match overlay {
+            OverlayMode::None => {
+                self.renderer
+                    .render_canvas(&self.canvas, black_box(palette))
+                    .expect("renderer render_canvas");
+                let t3 = Instant::now();
+                (Duration::ZERO, t3 - t2)
+            }
+            OverlayMode::NoticeHelp => {
+                self.renderer.draw_canvas(&self.canvas, black_box(palette));
+                self.renderer.draw_notice(HELP);
+                let t3 = Instant::now();
+                self.renderer.flush().expect("renderer flush");
+                let t4 = Instant::now();
+                (t3 - t2, t4 - t3)
+            }
             OverlayMode::MenuPattern => {
+                self.renderer.draw_canvas(&self.canvas, black_box(palette));
                 self.renderer
                     .draw_menu(Menu::Pattern(Pattern::Flow), pattern, palette);
+                let t3 = Instant::now();
+                self.renderer.flush().expect("renderer flush");
+                let t4 = Instant::now();
+                (t3 - t2, t4 - t3)
             }
             OverlayMode::MenuPalette => {
+                self.renderer.draw_canvas(&self.canvas, black_box(palette));
                 self.renderer
                     .draw_menu(Menu::Palette(Palette::Aurora), pattern, palette);
+                let t3 = Instant::now();
+                self.renderer.flush().expect("renderer flush");
+                let t4 = Instant::now();
+                (t3 - t2, t4 - t3)
             }
-        }
-        let t3 = Instant::now();
-        self.renderer.flush().expect("renderer flush");
-        let t4 = Instant::now();
+        };
 
         let step_dur = t1 - t0;
         let settle_dur = t2 - t1;
-        let draw_dur = t3 - t2;
-        let flush_dur = t4 - t3;
         let lit_cells = self.renderer.last_lit_count();
 
         self.frame_index += 1;

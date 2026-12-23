@@ -350,14 +350,18 @@ impl App {
     }
 
     fn render<W: Write>(&mut self, renderer: &mut TerminalRenderer<W>) -> Result<()> {
-        renderer.draw_canvas(&self.canvas, self.palette);
-        if let Some((text, _)) = &self.notice {
-            renderer.draw_notice(text);
+        if self.notice.is_none() && self.menu.is_none() {
+            renderer.render_canvas(&self.canvas, self.palette)?;
+        } else {
+            renderer.draw_canvas(&self.canvas, self.palette);
+            if let Some((text, _)) = &self.notice {
+                renderer.draw_notice(text);
+            }
+            if let Some(menu) = self.menu {
+                renderer.draw_menu(menu, self.pattern, self.palette);
+            }
+            renderer.flush()?;
         }
-        if let Some(menu) = self.menu {
-            renderer.draw_menu(menu, self.pattern, self.palette);
-        }
-        renderer.flush()?;
         Ok(())
     }
 }
