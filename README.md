@@ -21,6 +21,7 @@ mote --sound
 | `→` / `←` | Density |
 | `s` | React to system sound |
 | `space` | Pause |
+| Hold `p` or `c` | Open a menu: arrows to preview, `Enter` to keep, `Esc` to go back |
 | `?` | Show the keys |
 | `q` or `Esc` | Quit |
 
@@ -42,4 +43,4 @@ If your output device is also a microphone, as some USB headsets are, mote can't
 
 ## Terminal
 
-Needs truecolour and a font with braille characters. Trails fade towards black, so a dark background looks best.
+Needs truecolour and a font with braille characters. The hold menus also need a terminal that reports key releases (the kitty keyboard protocol), such as Rex. Trails fade towards black, so a dark background looks best.

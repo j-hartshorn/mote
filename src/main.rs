@@ -1,6 +1,7 @@
 mod canvas;
 mod field;
 mod history;
+mod menu;
 mod palette;
 mod pattern;
 mod sound;
@@ -15,25 +16,32 @@ use clap::{Parser, ValueEnum};
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::{
-        event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+        event::{
+            self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        },
         execute,
-        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement},
     },
     layout::{Rect, Size},
     style::{Color, Style},
     text::Text,
 };
 
-use crate::{canvas::Canvas, field::Field, palette::Palette, pattern::Pattern, sound::Listener};
+use crate::{
+    canvas::Canvas, field::Field, menu::Menu, menu::index_of, palette::Palette, pattern::Pattern,
+    sound::Listener,
+};
 
 const SPEEDS: [f32; 7] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
 const COVERAGES: [f32; 5] = [0.003, 0.006, 0.012, 0.02, 0.035];
 const NOTICE_SECS: Duration = Duration::from_secs(3);
+const HOLD_SECS: Duration = Duration::from_secs(1);
 const DEVICE_CHECK_SECS: Duration = Duration::from_secs(2);
 const LONGEST_STEP_SECS: f32 = 0.1;
 const HELP: &str = "\
-p   pattern
-c   colours
+p   pattern, hold for menu
+c   colours, hold for menu
 ↑↓  speed
 ←→  density
 s   sound
@@ -68,12 +76,22 @@ struct Args {
     fps: u8,
 }
 
+/// A key that's down, and the menu it opens if it stays down.
+struct Hold {
+    key: KeyCode,
+    since: Instant,
+    menu: Menu,
+}
+
 struct App {
     pattern: Pattern,
     palette: Palette,
     speed: usize,
     density: usize,
     paused: bool,
+    reports_releases: bool,
+    hold: Option<Hold>,
+    menu: Option<Menu>,
     listener: Option<Listener>,
     device_checked: Instant,
     notice: Option<(String, Instant)>,
@@ -90,6 +108,9 @@ impl App {
             speed: usize::from(args.speed) - 1,
             density: usize::from(args.density) - 1,
             paused: false,
+            reports_releases: false,
+            hold: None,
+            menu: None,
             listener: None,
             device_checked: Instant::now(),
             notice: None,
@@ -109,7 +130,6 @@ impl App {
         loop {
             while event::poll(frame_time.saturating_sub(last_frame.elapsed()))? {
                 if let Event::Key(key) = event::read()?
-                    && key.kind == KeyEventKind::Press
                     && !self.on_key(key)
                 {
                     return Ok(());
@@ -119,6 +139,7 @@ impl App {
             last_frame = Instant::now();
 
             self.follow_output_device();
+            self.open_held_menu();
             execute!(stdout(), BeginSynchronizedUpdate)?;
             terminal.draw(|frame| {
                 self.fit(frame.area());
@@ -133,17 +154,49 @@ impl App {
 
     /// Returns false when it's time to quit.
     fn on_key(&mut self, key: KeyEvent) -> bool {
+        self.hold
+            .take_if(|hold| key.kind == KeyEventKind::Release || hold.key != key.code);
+        let is_arrow = matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+        );
+        let is_repeat = key.kind == KeyEventKind::Repeat || self.hold.is_some();
+        if key.kind == KeyEventKind::Release || (is_repeat && !is_arrow) {
+            return true;
+        }
+        if key.code == KeyCode::Char('q')
+            || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return false;
+        }
+        if let Some(menu) = self.menu {
+            self.on_menu_key(menu, key.code);
+            return true;
+        }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return false,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
+            KeyCode::Esc => return false,
             KeyCode::Char('?') => {
                 self.notify(HELP);
                 return true;
             }
-            KeyCode::Char('p') => self.pattern = cycle(self.pattern, 1),
-            KeyCode::Char('P') => self.pattern = cycle(self.pattern, -1),
-            KeyCode::Char('c') => self.palette = cycle(self.palette, 1),
-            KeyCode::Char('C') => self.palette = cycle(self.palette, -1),
+            KeyCode::Char('p' | 'P') => {
+                self.hold(key.code, Menu::Pattern(self.pattern));
+                let step = if key.code == KeyCode::Char('p') {
+                    1
+                } else {
+                    -1
+                };
+                self.pattern = cycle(self.pattern, step);
+            }
+            KeyCode::Char('c' | 'C') => {
+                self.hold(key.code, Menu::Palette(self.palette));
+                let step = if key.code == KeyCode::Char('c') {
+                    1
+                } else {
+                    -1
+                };
+                self.palette = cycle(self.palette, step);
+            }
             KeyCode::Up => self.speed = (self.speed + 1).min(SPEEDS.len() - 1),
             KeyCode::Down => self.speed = self.speed.saturating_sub(1),
             KeyCode::Right => self.density = (self.density + 1).min(COVERAGES.len() - 1),
@@ -158,6 +211,48 @@ impl App {
         }
         self.notify(self.summary());
         true
+    }
+
+    fn on_menu_key(&mut self, menu: Menu, key: KeyCode) {
+        let step = match key {
+            KeyCode::Up => -1,
+            KeyCode::Down => 1,
+            KeyCode::Enter => {
+                self.menu = None;
+                return;
+            }
+            KeyCode::Esc => {
+                match menu {
+                    Menu::Pattern(original) => self.pattern = original,
+                    Menu::Palette(original) => self.palette = original,
+                }
+                self.menu = None;
+                return;
+            }
+            _ => return,
+        };
+        match menu {
+            Menu::Pattern(_) => self.pattern = cycle(self.pattern, step),
+            Menu::Palette(_) => self.palette = cycle(self.palette, step),
+        }
+    }
+
+    // Without release events, a tap would look the same as a hold.
+    fn hold(&mut self, key: KeyCode, menu: Menu) {
+        if self.reports_releases {
+            self.hold = Some(Hold {
+                key,
+                since: Instant::now(),
+                menu,
+            });
+        }
+    }
+
+    fn open_held_menu(&mut self) {
+        if let Some(hold) = self.hold.take_if(|hold| hold.since.elapsed() >= HOLD_SECS) {
+            self.menu = Some(hold.menu);
+            self.notice = None;
+        }
     }
 
     fn summary(&self) -> String {
@@ -236,12 +331,15 @@ impl App {
             frame.render_widget(ratatui::widgets::Clear, corner);
             frame.render_widget(text, corner);
         }
+        if let Some(menu) = self.menu {
+            menu.draw(self.pattern, self.palette, frame);
+        }
     }
 }
 
 fn cycle<T: ValueEnum + PartialEq>(current: T, step: isize) -> T {
     let all = T::value_variants();
-    let index = all.iter().position(|item| *item == current).unwrap_or(0) as isize;
+    let index = index_of(current) as isize;
     all[(index + step).rem_euclid(all.len() as isize) as usize].clone()
 }
 
@@ -254,7 +352,22 @@ fn name(value: impl ValueEnum) -> String {
 fn main() -> Result<()> {
     let args = Args::parse();
     let mut app = App::new(&args);
-    let result = app.run(&mut ratatui::init(), args.fps);
+    let mut terminal = ratatui::init();
+    app.reports_releases = supports_keyboard_enhancement().unwrap_or(false);
+    if app.reports_releases {
+        execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                    | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+            )
+        )?;
+    }
+    let result = app.run(&mut terminal, args.fps);
+    if app.reports_releases {
+        execute!(stdout(), PopKeyboardEnhancementFlags)?;
+    }
     ratatui::restore();
     result
 }
@@ -296,5 +409,60 @@ mod tests {
         assert!(press(&mut app, KeyCode::Char('c')));
         assert!(!press(&mut app, KeyCode::Char('q')));
         assert!(!app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
+
+    fn hold_for(app: &mut App, code: KeyCode, held: Duration) {
+        app.reports_releases = true;
+        press(app, code);
+        app.hold.as_mut().unwrap().since -= held;
+        app.open_held_menu();
+    }
+
+    #[test]
+    fn holding_opens_a_menu_and_tapping_does_not() {
+        let mut app = app();
+        hold_for(&mut app, KeyCode::Char('p'), Duration::from_millis(300));
+        assert_eq!(app.menu, None);
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..KeyEvent::from(KeyCode::Char('p'))
+        };
+        app.on_key(release);
+        assert!(app.hold.is_none());
+
+        hold_for(&mut app, KeyCode::Char('c'), HOLD_SECS);
+        assert_eq!(app.menu, Some(Menu::Palette(Palette::Aurora)));
+    }
+
+    #[test]
+    fn key_repeat_does_not_race_through_patterns() {
+        let mut app = app();
+        app.reports_releases = true;
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Char('p'));
+        }
+        assert_eq!(app.pattern, Pattern::Drift);
+    }
+
+    #[test]
+    fn terminals_without_releases_still_cycle_on_every_tap() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.pattern, Pattern::Orbit);
+    }
+
+    #[test]
+    fn enter_keeps_the_choice_and_escape_puts_it_back() {
+        let mut app = app();
+        hold_for(&mut app, KeyCode::Char('p'), HOLD_SECS);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.pattern, app.menu), (Pattern::Orbit, None));
+
+        hold_for(&mut app, KeyCode::Char('p'), HOLD_SECS);
+        press(&mut app, KeyCode::Down);
+        assert!(press(&mut app, KeyCode::Esc));
+        assert_eq!((app.pattern, app.menu), (Pattern::Orbit, None));
     }
 }

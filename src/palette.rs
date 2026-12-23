@@ -101,6 +101,12 @@ impl Palette {
         }
     }
 
+    /// The colours that make up the gradient, darkest first.
+    pub fn swatch(self) -> [Color; STOPS] {
+        self.stops()
+            .map(|[red, green, blue]| Color::Rgb(red, green, blue))
+    }
+
     /// `tone` picks a point along the gradient, `glow` fades it towards black. Both are 0 to 1.
     pub fn colour(self, tone: f32, glow: f32) -> Color {
         let stops = self.stops();
