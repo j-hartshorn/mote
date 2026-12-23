@@ -1,0 +1,847 @@
+use std::io::{self, Write};
+
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Style},
+    text::Text,
+    widgets::{Clear, Widget},
+};
+
+use crate::{
+    canvas::Canvas,
+    menu::{MENU_WIDTH, Menu},
+    palette::Palette,
+    pattern::Pattern,
+};
+
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const CLEAR_SCREEN: &[u8] = b"\x1b[0m\x1b[2J";
+
+/// Maximum bytes emitted for a single cell when `row < 999` and `col < 999`:
+/// CUP (`\x1b[999;999H` = 10, max 4-byte store touch 11) +
+/// SGR (`\x1b[38;2;255;255;255m` = 19, max touch 20) +
+/// UTF-8 char (4) = 33 bytes (max touch 37, padded to 40).
+const MAX_CELL_BYTES: usize = 40;
+
+/// Packed 4-byte foreground colour supporting every colour `mote` emits.
+///
+/// Tag in top byte:
+/// - `0x00`: `Color::Reset` (`\x1b[39m`)
+/// - `0x01`: `Color::DarkGray` (`\x1b[90m`)
+/// - `0x02`: `Color::Gray` (`\x1b[37m`)
+/// - `0x03`: `Color::Rgb(r, g, b)` (`\x1b[38;2;r;g;bm`)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct CellFg(u32);
+
+impl CellFg {
+    pub const RESET: Self = Self(0);
+    pub const DARK_GRAY: Self = Self(0x01_00_00_00);
+    pub const GRAY: Self = Self(0x02_00_00_00);
+
+    #[inline(always)]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(0x03_00_00_00 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+    }
+
+    #[inline(always)]
+    pub const fn from_ratatui(color: Color) -> Self {
+        match color {
+            Color::Reset => Self::RESET,
+            Color::DarkGray => Self::DARK_GRAY,
+            Color::Gray => Self::GRAY,
+            Color::Rgb(r, g, b) => Self::rgb(r, g, b),
+            _ => Self::RESET,
+        }
+    }
+
+    #[inline(always)]
+    const fn tag(self) -> u8 {
+        (self.0 >> 24) as u8
+    }
+
+    #[inline(always)]
+    const fn r(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    const fn g(self) -> u8 {
+        ((self.0 >> 8) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    const fn b(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+}
+
+/// Compact 8-byte terminal cell. Equality compiles to a single 64-bit integer compare.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct ScreenCell {
+    pub ch: u32,
+    pub fg: CellFg,
+}
+
+impl ScreenCell {
+    pub const EMPTY: Self = Self {
+        ch: ' ' as u32,
+        fg: CellFg::RESET,
+    };
+
+    #[inline(always)]
+    pub const fn new(ch: char, fg: CellFg) -> Self {
+        Self { ch: ch as u32, fg }
+    }
+
+    #[inline(always)]
+    pub const fn braille(mask: u8, fg: CellFg) -> Self {
+        Self {
+            ch: 0x2800 + mask as u32,
+            fg,
+        }
+    }
+}
+
+/// 8-byte aligned decimal + delimiter LUT entry: 1 `ldp` load + 1 unaligned 4-byte store + 1 add.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct DecDelim {
+    bytes: [u8; 4],
+    len: u32,
+}
+
+const DEC_LUT_LEN: usize = 1000;
+
+const fn build_dec_delim<const N: usize>(delim: u8) -> [DecDelim; N] {
+    let mut table = [DecDelim {
+        bytes: [0; 4],
+        len: 0,
+    }; N];
+    let mut i = 0usize;
+    while i < N {
+        if i < 10 {
+            table[i] = DecDelim {
+                bytes: [b'0' + i as u8, delim, 0, 0],
+                len: 2,
+            };
+        } else if i < 100 {
+            table[i] = DecDelim {
+                bytes: [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, delim, 0],
+                len: 3,
+            };
+        } else {
+            table[i] = DecDelim {
+                bytes: [
+                    b'0' + (i / 100) as u8,
+                    b'0' + ((i / 10) % 10) as u8,
+                    b'0' + (i % 10) as u8,
+                    delim,
+                ],
+                len: 4,
+            };
+        }
+        i += 1;
+    }
+    table
+}
+
+/// Precomputed decimal + `';'` for `0..=999` (covers RGB `r`/`g` and cursor `row`).
+const DEC_SEMI: [DecDelim; DEC_LUT_LEN] = build_dec_delim(b';');
+/// Precomputed decimal + `'H'` for `0..=999` (covers cursor `col`).
+const DEC_H: [DecDelim; DEC_LUT_LEN] = build_dec_delim(b'H');
+/// Precomputed decimal + `'m'` for `0..=255` (covers RGB `b`).
+const DEC_M: [DecDelim; 256] = build_dec_delim(b'm');
+
+/// Precomputed 3-byte UTF-8 encodings for all 256 braille characters (`U+2800..=U+28FF`),
+/// padded to 4 bytes for single-instruction loads/stores.
+const BRAILLE_UTF8: [[u8; 4]; 256] = {
+    let mut table = [[0u8; 4]; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        table[m] = [0xE2, 0xA0 | ((m >> 6) as u8), 0x80 | ((m & 0x3F) as u8), 0];
+        m += 1;
+    }
+    table
+};
+
+/// Direct, zero-allocation terminal renderer replacing per-frame `ratatui::Terminal::draw` +
+/// `Buffer::reset`/`diff` + `CrosstermBackend`.
+///
+/// Uses a `u64` bitset (`prev_bits` / `curr_bits`) over 64-cell-padded 8-byte `ScreenCell` buffers
+/// to diff strictly in row-major order in `O(lit_cells + cells / 64)` time, emitting minimal CUP
+/// and SGR sequences wrapped in `BeginSynchronizedUpdate` / `EndSynchronizedUpdate` with a single
+/// `write_all` + `flush`.
+pub struct TerminalRenderer<W: Write> {
+    writer: W,
+    cols: u16,
+    rows: u16,
+    cell_count: usize,
+    prev: Vec<ScreenCell>,
+    curr: Vec<ScreenCell>,
+    prev_bits: Vec<u64>,
+    curr_bits: Vec<u64>,
+    out: Vec<u8>,
+    emitted_fg: CellFg,
+    needs_clear: bool,
+    last_lit_count: usize,
+    // Phase 1 temporary scratch buffer for Canvas::draw before @canvas merges visible_cells().
+    canvas_scratch: Buffer,
+    // Tiny scratch buffer used only for non-ASCII notices or tiny-terminal menu fallback.
+    overlay_scratch: Buffer,
+}
+
+impl<W: Write> TerminalRenderer<W> {
+    pub fn new(writer: W, cols: u16, rows: u16) -> Self {
+        let cell_count = usize::from(cols) * usize::from(rows);
+        let words = cell_count.div_ceil(64);
+        let padded = words * 64;
+        Self {
+            writer,
+            cols,
+            rows,
+            cell_count,
+            prev: vec![ScreenCell::EMPTY; padded],
+            curr: vec![ScreenCell::EMPTY; padded],
+            prev_bits: vec![0; words],
+            curr_bits: vec![0; words],
+            out: Vec::with_capacity(cell_count.saturating_mul(12).max(4096)),
+            emitted_fg: CellFg::RESET,
+            needs_clear: false,
+            last_lit_count: 0,
+            canvas_scratch: Buffer::empty(Rect::new(0, 0, cols, rows)),
+            overlay_scratch: Buffer::empty(Rect::ZERO),
+        }
+    }
+
+    #[inline]
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    #[inline]
+    pub fn writer_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// Number of non-empty cells present in the most recently flushed frame.
+    #[inline]
+    pub fn last_lit_count(&self) -> usize {
+        self.last_lit_count
+    }
+
+    /// Resizes backing buffers and schedules a clean screen clear on the next flush.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        if self.cols == cols && self.rows == rows {
+            return;
+        }
+        let had_size = self.cols > 0 && self.rows > 0;
+        self.cols = cols;
+        self.rows = rows;
+        let cell_count = usize::from(cols) * usize::from(rows);
+        let words = cell_count.div_ceil(64);
+        let padded = words * 64;
+        self.cell_count = cell_count;
+        self.prev.clear();
+        self.prev.resize(padded, ScreenCell::EMPTY);
+        self.curr.clear();
+        self.curr.resize(padded, ScreenCell::EMPTY);
+        self.prev_bits.clear();
+        self.prev_bits.resize(words, 0);
+        self.curr_bits.clear();
+        self.curr_bits.resize(words, 0);
+        self.canvas_scratch.resize(Rect::new(0, 0, cols, rows));
+        self.emitted_fg = CellFg::RESET;
+        self.last_lit_count = 0;
+        if had_size {
+            self.needs_clear = true;
+        }
+    }
+
+    /// Writes a single cell into the staging buffer at linear index `idx`.
+    #[inline(always)]
+    pub fn put_idx(&mut self, idx: usize, cell: ScreenCell) {
+        if idx < self.cell_count {
+            self.curr[idx] = cell;
+            let bit = 1u64 << (idx & 63);
+            if cell == ScreenCell::EMPTY {
+                self.curr_bits[idx >> 6] &= !bit;
+            } else {
+                self.curr_bits[idx >> 6] |= bit;
+            }
+        }
+    }
+
+    /// Writes a single cell into the staging buffer at `(col, row)`.
+    #[inline(always)]
+    pub fn put_cell(&mut self, col: u16, row: u16, cell: ScreenCell) {
+        if col < self.cols && row < self.rows {
+            let idx = usize::from(row) * usize::from(self.cols) + usize::from(col);
+            self.put_idx(idx, cell);
+        }
+    }
+
+    /// Populates the staging buffer with the settled `Canvas` cells for `palette`.
+    pub fn draw_canvas(&mut self, canvas: &Canvas, palette: Palette) {
+        if self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        // Phase 1 bridge: will be replaced in Phase 2 by direct `canvas.visible_cells()` + `palette.rgb_lut()`.
+        let area = Rect::new(0, 0, self.cols, self.rows);
+        self.canvas_scratch.reset();
+        canvas.draw(palette, area, &mut self.canvas_scratch);
+        for (idx, cell) in self.canvas_scratch.content.iter().enumerate() {
+            let sym = cell.symbol();
+            if sym == " " && cell.fg == Color::Reset {
+                continue;
+            }
+            if let Some(ch) = sym.chars().next() {
+                self.curr[idx] = ScreenCell::new(ch, CellFg::from_ratatui(cell.fg));
+                self.curr_bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+    }
+
+    /// Draws the bottom-left `DarkGray` notice overlay directly into the staging buffer.
+    pub fn draw_notice(&mut self, text: &str) {
+        if self.cols == 0 || self.rows == 0 || text.is_empty() {
+            return;
+        }
+
+        // Fast zero-allocation path for printable ASCII + arrow glyphs (100% of HELP & summary notices).
+        let is_fast = text.chars().all(|c| {
+            c == '\n'
+                || (' '..='~').contains(&c)
+                || matches!(c, '↑' | '↓' | '←' | '→')
+        });
+
+        if !is_fast {
+            self.draw_notice_fallback(text);
+            return;
+        }
+
+        let mut line_count = 0usize;
+        let mut max_width = 0usize;
+        for line in text.lines() {
+            line_count += 1;
+            max_width = max_width.max(line.chars().count());
+        }
+        let height = (line_count as u16).min(self.rows);
+        let width = (max_width as u16).min(self.cols);
+        if height == 0 || width == 0 {
+            return;
+        }
+
+        let start_y = self.rows - height;
+        let cols_usize = usize::from(self.cols);
+        let width_usize = usize::from(width);
+        let pad = ScreenCell::new(' ', CellFg::DARK_GRAY);
+
+        for (dy, line) in text.lines().take(usize::from(height)).enumerate() {
+            let row_start = (usize::from(start_y) + dy) * cols_usize;
+            let row_slice = &mut self.curr[row_start..row_start + width_usize];
+            let mut x = 0usize;
+            for ch in line.chars().take(width_usize) {
+                row_slice[x] = ScreenCell::new(ch, CellFg::DARK_GRAY);
+                x += 1;
+            }
+            while x < width_usize {
+                row_slice[x] = pad;
+                x += 1;
+            }
+            set_bits_range(&mut self.curr_bits, row_start, width_usize);
+        }
+    }
+
+    #[cold]
+    fn draw_notice_fallback(&mut self, text: &str) {
+        let styled = Text::styled(text, Style::new().fg(Color::DarkGray));
+        let height = (styled.height() as u16).min(self.rows);
+        let width = (styled.width() as u16).min(self.cols);
+        if height == 0 || width == 0 {
+            return;
+        }
+        let local = Rect::new(0, 0, width, height);
+        self.overlay_scratch.resize(local);
+        self.overlay_scratch.reset();
+        Clear.render(local, &mut self.overlay_scratch);
+        styled.render(local, &mut self.overlay_scratch);
+        self.blit_scratch(0, self.rows - height, width, height);
+    }
+
+    /// Draws the centered modal `Menu` directly into the staging buffer.
+    pub fn draw_menu(&mut self, menu: Menu, pattern: Pattern, palette: Palette) {
+        if self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        let static_rows = menu.static_rows();
+        let menu_height = static_rows.len() as u16;
+        if self.cols < MENU_WIDTH || self.rows < menu_height {
+            self.draw_menu_fallback(menu, pattern, palette);
+            return;
+        }
+
+        let rect = menu.rect(self.cols, self.rows);
+        let cols_usize = usize::from(self.cols);
+        let x0 = usize::from(rect.x);
+        let y0 = usize::from(rect.y);
+        let selected = menu.selected_index(pattern, palette);
+        let highlight_fg = CellFg::from_ratatui(palette.colour(0.8, 1.0));
+
+        for (dy, static_row) in static_rows.iter().enumerate() {
+            let row_start = (y0 + dy) * cols_usize + x0;
+            let dst = &mut self.curr[row_start..row_start + MENU_WIDTH as usize];
+            dst.copy_from_slice(static_row);
+            if dy == selected + 1 {
+                dst[1] = ScreenCell::new('›', highlight_fg);
+                for cell in &mut dst[2..MENU_WIDTH as usize - 1] {
+                    cell.fg = highlight_fg;
+                }
+            }
+            set_bits_range(&mut self.curr_bits, row_start, MENU_WIDTH as usize);
+        }
+    }
+
+    #[cold]
+    fn draw_menu_fallback(&mut self, menu: Menu, pattern: Pattern, palette: Palette) {
+        let area = Rect::new(0, 0, self.cols, self.rows);
+        let rect = menu.rect(self.cols, self.rows);
+        if rect.is_empty() {
+            return;
+        }
+        let local = Rect::new(0, 0, rect.width, rect.height);
+        self.overlay_scratch.resize(local);
+        self.overlay_scratch.reset();
+        if rect == area {
+            menu.render_to_buffer(pattern, palette, local, &mut self.overlay_scratch);
+            self.blit_scratch(0, 0, rect.width, rect.height);
+        } else {
+            self.overlay_scratch.resize(area);
+            self.overlay_scratch.reset();
+            menu.render_to_buffer(pattern, palette, area, &mut self.overlay_scratch);
+            for dy in 0..rect.height {
+                let y = rect.y + dy;
+                for dx in 0..rect.width {
+                    let x = rect.x + dx;
+                    let c = &self.overlay_scratch[(x, y)];
+                    let ch = c.symbol().chars().next().unwrap_or(' ');
+                    self.put_cell(x, y, ScreenCell::new(ch, CellFg::from_ratatui(c.fg)));
+                }
+            }
+        }
+    }
+
+    fn blit_scratch(&mut self, dst_x: u16, dst_y: u16, width: u16, height: u16) {
+        let cols_usize = usize::from(self.cols);
+        for dy in 0..height {
+            let row_start = usize::from(dst_y + dy) * cols_usize + usize::from(dst_x);
+            for dx in 0..width {
+                let c = &self.overlay_scratch[(dx, dy)];
+                let ch = c.symbol().chars().next().unwrap_or(' ');
+                let sc = ScreenCell::new(ch, CellFg::from_ratatui(c.fg));
+                let idx = row_start + usize::from(dx);
+                self.curr[idx] = sc;
+                let bit = 1u64 << (idx & 63);
+                if sc == ScreenCell::EMPTY {
+                    self.curr_bits[idx >> 6] &= !bit;
+                } else {
+                    self.curr_bits[idx >> 6] |= bit;
+                }
+            }
+        }
+    }
+
+    /// Diffs the staged frame against the previously emitted frame, writes a single synchronized
+    /// ANSI update to the underlying writer, flushes once, and resets the staging buffer.
+    ///
+    /// Returns the number of ANSI bytes emitted.
+    pub fn flush(&mut self) -> io::Result<usize> {
+        self.out.clear();
+        self.out.extend_from_slice(SYNC_BEGIN);
+
+        if self.needs_clear {
+            self.out.extend_from_slice(CLEAR_SCREEN);
+            self.emitted_fg = CellFg::RESET;
+            self.needs_clear = false;
+        }
+
+        let cols = self.cols;
+        let cols_usize = usize::from(cols);
+        let mut cursor_col: u16 = 0;
+        let mut cursor_row: u16 = 0;
+        let mut cursor_valid = false;
+        let mut emitted_fg = self.emitted_fg;
+
+        let mut row: u16 = 0;
+        let mut row_start: usize = 0;
+        let mut next_row_start: usize = cols_usize;
+        let mut lit_count: usize = 0;
+
+        let words = self.curr_bits.len();
+        let fast_coords = usize::from(self.rows) < DEC_LUT_LEN && cols_usize < DEC_LUT_LEN;
+
+        for w in 0..words {
+            let cbits = self.curr_bits[w];
+            let pbits = self.prev_bits[w];
+            self.prev_bits[w] = cbits;
+            self.curr_bits[w] = 0;
+            lit_count += cbits.count_ones() as usize;
+
+            let mut mask = pbits | cbits;
+            if mask == 0 {
+                continue;
+            }
+            let base = w << 6;
+            let curr_chunk: &mut [ScreenCell; 64] = (&mut self.curr[base..base + 64])
+                .try_into()
+                .expect("padded to 64");
+            let prev_chunk: &mut [ScreenCell; 64] = (&mut self.prev[base..base + 64])
+                .try_into()
+                .expect("padded to 64");
+
+            if fast_coords {
+                // Reserve once per 64-cell word so inner loop writes directly with zero capacity checks.
+                let max_bytes = (mask.count_ones() as usize) * MAX_CELL_BYTES;
+                self.out.reserve(max_bytes);
+                let mut out_len = self.out.len();
+                let base_ptr = self.out.as_mut_ptr();
+
+                while mask != 0 {
+                    let tz = (mask.trailing_zeros() as usize) & 63;
+                    mask &= mask - 1;
+
+                    let new_cell = curr_chunk[tz];
+                    curr_chunk[tz] = ScreenCell::EMPTY;
+                    let old_cell = prev_chunk[tz];
+                    if new_cell == old_cell {
+                        continue;
+                    }
+                    prev_chunk[tz] = new_cell;
+
+                    let idx = base + tz;
+                    if idx >= next_row_start {
+                        let next2 = next_row_start + cols_usize;
+                        if idx < next2 {
+                            row += 1;
+                            row_start = next_row_start;
+                            next_row_start = next2;
+                        } else {
+                            row = (idx / cols_usize) as u16;
+                            row_start = usize::from(row) * cols_usize;
+                            next_row_start = row_start + cols_usize;
+                        }
+                    }
+                    let col = (idx - row_start) as u16;
+
+                    let need_move = !cursor_valid || cursor_row != row || cursor_col != col;
+                    let need_sgr = new_cell.fg != emitted_fg;
+
+                    // SAFETY: We reserved `popcnt(mask) * MAX_CELL_BYTES` bytes before the loop,
+                    // each iteration writes at most `MAX_CELL_BYTES` bytes (max touch 37 <= 40),
+                    // and `row + 1 < DEC_LUT_LEN`, `col + 1 < DEC_LUT_LEN`.
+                    unsafe {
+                        let p = base_ptr.add(out_len);
+                        out_len += emit_cell_unchecked(
+                            p,
+                            row,
+                            col,
+                            need_move,
+                            new_cell,
+                            need_sgr,
+                        );
+                    }
+
+                    emitted_fg = new_cell.fg;
+                    cursor_row = row;
+                    cursor_col = col + 1;
+                    cursor_valid = cursor_col < cols;
+                }
+
+                // SAFETY: `out_len` advances by exact initialized byte counts and stays <= capacity.
+                unsafe {
+                    debug_assert!(out_len <= self.out.capacity());
+                    self.out.set_len(out_len);
+                }
+            } else {
+                while mask != 0 {
+                    let tz = (mask.trailing_zeros() as usize) & 63;
+                    mask &= mask - 1;
+
+                    let new_cell = curr_chunk[tz];
+                    curr_chunk[tz] = ScreenCell::EMPTY;
+                    let old_cell = prev_chunk[tz];
+                    if new_cell == old_cell {
+                        continue;
+                    }
+                    prev_chunk[tz] = new_cell;
+
+                    let idx = base + tz;
+                    if idx >= next_row_start {
+                        row = (idx / cols_usize) as u16;
+                        row_start = usize::from(row) * cols_usize;
+                        next_row_start = row_start + cols_usize;
+                    }
+                    let col = (idx - row_start) as u16;
+
+                    let need_move = !cursor_valid || cursor_row != row || cursor_col != col;
+                    let need_sgr = new_cell.fg != emitted_fg;
+                    emit_cell_large_coords(&mut self.out, row, col, need_move, new_cell, need_sgr);
+
+                    emitted_fg = new_cell.fg;
+                    cursor_row = row;
+                    cursor_col = col + 1;
+                    cursor_valid = cursor_col < cols;
+                }
+            }
+        }
+
+        self.emitted_fg = emitted_fg;
+        self.last_lit_count = lit_count;
+        self.out.extend_from_slice(SYNC_END);
+
+        let bytes = self.out.len();
+        self.writer.write_all(&self.out)?;
+        self.writer.flush()?;
+        Ok(bytes)
+    }
+
+    /// Resets terminal SGR attributes cleanly on shutdown.
+    pub fn reset_style(&mut self) -> io::Result<()> {
+        if self.emitted_fg != CellFg::RESET {
+            self.writer.write_all(b"\x1b[0m")?;
+            self.writer.flush()?;
+            self.emitted_fg = CellFg::RESET;
+        }
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn set_bits_range(bits: &mut [u64], start: usize, len: usize) {
+    let mut idx = start;
+    let end = start + len;
+    while idx < end {
+        let w = idx >> 6;
+        let bit_off = idx & 63;
+        let take = (end - idx).min(64 - bit_off);
+        let mask = if take == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << take) - 1) << bit_off
+        };
+        bits[w] |= mask;
+        idx += take;
+    }
+}
+
+#[inline(always)]
+unsafe fn write_dec_delim(p: *mut u8, pos: usize, entry: DecDelim) -> usize {
+    unsafe {
+        std::ptr::copy_nonoverlapping(entry.bytes.as_ptr(), p.add(pos), 4);
+    }
+    pos + entry.len as usize
+}
+
+/// Writes CUP + SGR + UTF-8 character directly into `p` (must have >= `MAX_CELL_BYTES` writable).
+#[inline(always)]
+unsafe fn emit_cell_unchecked(
+    p: *mut u8,
+    row: u16,
+    col: u16,
+    need_move: bool,
+    cell: ScreenCell,
+    need_sgr: bool,
+) -> usize {
+    let mut pos = 0usize;
+
+    if need_move {
+        unsafe {
+            *p = 0x1B;
+            *p.add(1) = b'[';
+            pos = write_dec_delim(p, 2, *DEC_SEMI.get_unchecked(usize::from(row) + 1));
+            pos = write_dec_delim(p, pos, *DEC_H.get_unchecked(usize::from(col) + 1));
+        }
+    }
+
+    if need_sgr {
+        pos = unsafe { write_sgr_unchecked(p, pos, cell.fg) };
+    }
+
+    unsafe { write_char_unchecked(p, pos, cell.ch) }
+}
+
+const FIXED_SGR: [[u8; 8]; 3] = [*b"\x1b[39m\0\0\0", *b"\x1b[90m\0\0\0", *b"\x1b[37m\0\0\0"];
+
+#[inline(always)]
+unsafe fn write_sgr_unchecked(p: *mut u8, mut pos: usize, fg: CellFg) -> usize {
+    unsafe {
+        let tag = fg.tag();
+        if tag == 3 {
+            std::ptr::copy_nonoverlapping(b"\x1b[38;2;\0".as_ptr(), p.add(pos), 8);
+            pos = write_dec_delim(p, pos + 7, *DEC_SEMI.get_unchecked(usize::from(fg.r())));
+            pos = write_dec_delim(p, pos, *DEC_SEMI.get_unchecked(usize::from(fg.g())));
+            write_dec_delim(p, pos, *DEC_M.get_unchecked(usize::from(fg.b())))
+        } else {
+            let seq = FIXED_SGR.get_unchecked((tag as usize).min(2));
+            std::ptr::copy_nonoverlapping(seq.as_ptr(), p.add(pos), 8);
+            pos + 5
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn write_char_unchecked(p: *mut u8, pos: usize, ch: u32) -> usize {
+    unsafe {
+        if (ch & !0xFF) == 0x2800 {
+            let bytes = BRAILLE_UTF8.get_unchecked((ch & 0xFF) as usize);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(pos), 4);
+            pos + 3
+        } else if ch < 0x80 {
+            *p.add(pos) = ch as u8;
+            pos + 1
+        } else if let Some(c) = char::from_u32(ch) {
+            let mut tmp = [0u8; 4];
+            let s = c.encode_utf8(&mut tmp);
+            std::ptr::copy_nonoverlapping(s.as_ptr(), p.add(pos), s.len());
+            pos + s.len()
+        } else {
+            *p.add(pos) = b' ';
+            pos + 1
+        }
+    }
+}
+
+#[cold]
+fn emit_cell_large_coords(
+    out: &mut Vec<u8>,
+    row: u16,
+    col: u16,
+    need_move: bool,
+    cell: ScreenCell,
+    need_sgr: bool,
+) {
+    if need_move {
+        out.extend_from_slice(b"\x1b[");
+        push_usize_dec(out, usize::from(row) + 1);
+        out.push(b';');
+        push_usize_dec(out, usize::from(col) + 1);
+        out.push(b'H');
+    }
+    out.reserve(MAX_CELL_BYTES);
+    let len = out.len();
+    // SAFETY: `MAX_CELL_BYTES` reserved; SGR + char writes at most 24 bytes (max touch 25 <= 40).
+    unsafe {
+        let p = out.as_mut_ptr().add(len);
+        let mut pos = 0usize;
+        if need_sgr {
+            pos = write_sgr_unchecked(p, pos, cell.fg);
+        }
+        pos = write_char_unchecked(p, pos, cell.ch);
+        out.set_len(len + pos);
+    }
+}
+
+#[cold]
+fn push_usize_dec(out: &mut Vec<u8>, mut val: usize) {
+    let mut digits = [0u8; 20];
+    let mut n = 0usize;
+    loop {
+        digits[n] = b'0' + (val % 10) as u8;
+        n += 1;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    for i in (0..n).rev() {
+        out.push(digits[i]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dec_lut_matches_std_formatting() {
+        for i in 0..DEC_LUT_LEN {
+            let e_semi = DEC_SEMI[i];
+            let s_semi = std::str::from_utf8(&e_semi.bytes[..e_semi.len as usize]).unwrap();
+            assert_eq!(s_semi, format!("{i};"));
+
+            let e_h = DEC_H[i];
+            let s_h = std::str::from_utf8(&e_h.bytes[..e_h.len as usize]).unwrap();
+            assert_eq!(s_h, format!("{i}H"));
+        }
+        for i in 0..256 {
+            let e_m = DEC_M[i];
+            let s_m = std::str::from_utf8(&e_m.bytes[..e_m.len as usize]).unwrap();
+            assert_eq!(s_m, format!("{i}m"));
+        }
+    }
+
+    #[test]
+    fn braille_utf8_lut_matches_char_encoding() {
+        for m in 0..256u32 {
+            let ch = char::from_u32(0x2800 + m).unwrap();
+            let mut expected = [0u8; 4];
+            let s = ch.encode_utf8(&mut expected);
+            assert_eq!(s.len(), 3);
+            assert_eq!(&BRAILLE_UTF8[m as usize][..3], s.as_bytes());
+        }
+    }
+
+    #[test]
+    fn elides_adjacent_cup_and_duplicate_sgr_and_handles_right_edge() {
+        let mut r = TerminalRenderer::new(Vec::<u8>::new(), 4, 2);
+        let fg = CellFg::rgb(10, 20, 30);
+        // Write cols 2 and 3 (right edge) on row 0, then col 0 on row 1.
+        r.put_cell(2, 0, ScreenCell::braille(0x01, fg));
+        r.put_cell(3, 0, ScreenCell::braille(0x08, fg));
+        r.put_cell(0, 1, ScreenCell::braille(0xFF, fg));
+        r.flush().unwrap();
+
+        let out = std::str::from_utf8(r.writer_mut()).unwrap();
+        // Should emit CUP(1,3) + SGR + ⠁ + ⠈ (no CUP, no SGR) + CUP(2,1) (after right edge) + ⣿ (no SGR)
+        assert_eq!(
+            out,
+            "\x1b[?2026h\x1b[1;3H\x1b[38;2;10;20;30m⠁⠈\x1b[2;1H⣿\x1b[?2026l"
+        );
+    }
+
+    #[test]
+    fn incremental_diff_skips_unchanged_and_clears_removed() {
+        let mut r = TerminalRenderer::new(Vec::<u8>::new(), 10, 4);
+        let fg = CellFg::rgb(100, 150, 200);
+        r.put_cell(1, 1, ScreenCell::braille(0x01, fg));
+        r.put_cell(2, 1, ScreenCell::braille(0x02, fg));
+        r.flush().unwrap();
+        r.writer_mut().clear();
+
+        // Frame 2: (1,1) unchanged, (2,1) removed
+        r.put_cell(1, 1, ScreenCell::braille(0x01, fg));
+        r.flush().unwrap();
+        let out = std::str::from_utf8(r.writer_mut()).unwrap();
+        assert_eq!(out, "\x1b[?2026h\x1b[2;3H\x1b[39m \x1b[?2026l");
+    }
+
+    #[test]
+    fn resize_emits_clear_screen_and_resets_state() {
+        let mut r = TerminalRenderer::new(Vec::<u8>::new(), 10, 4);
+        r.put_cell(0, 0, ScreenCell::braille(0x01, CellFg::rgb(1, 2, 3)));
+        r.flush().unwrap();
+        r.writer_mut().clear();
+
+        r.resize(12, 5);
+        r.put_cell(0, 0, ScreenCell::braille(0x01, CellFg::rgb(1, 2, 3)));
+        r.flush().unwrap();
+        let out = std::str::from_utf8(r.writer_mut()).unwrap();
+        assert_eq!(
+            out,
+            "\x1b[?2026h\x1b[0m\x1b[2J\x1b[1;1H\x1b[38;2;1;2;3m⠁\x1b[?2026l"
+        );
+    }
+}

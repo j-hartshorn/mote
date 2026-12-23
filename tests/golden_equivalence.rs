@@ -20,6 +20,7 @@ use mote::{
     name,
     palette::Palette,
     pattern::Pattern,
+    renderer::TerminalRenderer,
     sound::Sound,
 };
 use ratatui::{
@@ -1439,4 +1440,362 @@ fn harness_catches_subtle_visual_regressions() {
     let fake_stream = b"\x1b[?2026h\x1b[1;1H\x1b[38;2;1;2;3m\xe2\xa0\x81\x1b[?2026l";
     emu.feed_frame(fake_stream);
     assert!(compare_frames(&emu.snapshot("tampered"), &baseline).is_err());
+}
+
+struct RendererTestRig {
+    field: Field,
+    canvas: Canvas,
+    renderer: TerminalRenderer<SharedSink>,
+    sink: SharedSink,
+    emulator: AnsiEmulator,
+}
+
+impl RendererTestRig {
+    fn new(width: u16, height: u16, seed: u64) -> Self {
+        fastrand::seed(seed);
+        let mut canvas = Canvas::default();
+        canvas.resize(width, height);
+        let (cw, ch) = canvas.size();
+        let mut field = Field::default();
+        field.resize(cw, ch);
+        let sink = SharedSink::default();
+        let renderer = TerminalRenderer::new(sink.clone(), width, height);
+        Self {
+            field,
+            canvas,
+            renderer,
+            sink,
+            emulator: AnsiEmulator::new(width, height),
+        }
+    }
+
+    fn resize(&mut self, width: u16, height: u16) {
+        self.canvas.resize(width, height);
+        let (cw, ch) = self.canvas.size();
+        self.field.resize(cw, ch);
+        self.renderer.resize(width, height);
+        self.emulator = AnsiEmulator::new(width, height);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_and_render(
+        &mut self,
+        pattern: Pattern,
+        palette: Palette,
+        coverage: f32,
+        speed: f32,
+        dt: f32,
+        sound: Option<Sound>,
+        notice: Option<&str>,
+        menu: Option<Menu>,
+        snap_name: &str,
+    ) -> FrameSnap {
+        self.field
+            .step(pattern, coverage, dt * speed, sound, &mut self.canvas);
+        self.canvas.settle(dt, pattern.trail_secs());
+        self.render_only(pattern, palette, notice, menu, snap_name)
+    }
+
+    fn render_only(
+        &mut self,
+        pattern: Pattern,
+        palette: Palette,
+        notice: Option<&str>,
+        menu: Option<Menu>,
+        snap_name: &str,
+    ) -> FrameSnap {
+        self.renderer.draw_canvas(&self.canvas, palette);
+        if let Some(text) = notice {
+            self.renderer.draw_notice(text);
+        }
+        if let Some(m) = menu {
+            self.renderer.draw_menu(m, pattern, palette);
+        }
+        self.renderer.flush().unwrap();
+
+        let mut writer = self.sink.0.borrow_mut();
+        self.emulator.feed_frame(writer.as_slice());
+        writer.clear();
+        self.emulator.snapshot(snap_name)
+    }
+}
+
+#[test]
+fn terminal_renderer_all_22_patterns_golden() {
+    let mut frames = Vec::new();
+    for (idx, &pattern) in Pattern::value_variants().iter().enumerate() {
+        let mut rig = RendererTestRig::new(60, 24, 0x5EED_0100 + idx as u64);
+        for step in 1..=90 {
+            if step == 30 || step == 90 {
+                let snap = rig.step_and_render(
+                    pattern,
+                    Palette::Aurora,
+                    COVERAGES[2],
+                    SPEEDS[3],
+                    DT,
+                    None,
+                    None,
+                    None,
+                    &format!("pattern/{}/f{}", name(pattern), step),
+                );
+                assert!(snap.lit_count() > 0);
+                frames.push(snap);
+            } else if step >= 88 {
+                // Exercise incremental multi-frame ANSI diffing on frames 88-89.
+                rig.step_and_render(
+                    pattern,
+                    Palette::Aurora,
+                    COVERAGES[2],
+                    SPEEDS[3],
+                    DT,
+                    None,
+                    None,
+                    None,
+                    "intermediate",
+                );
+            } else {
+                rig.field
+                    .step(pattern, COVERAGES[2], DT * SPEEDS[3], None, &mut rig.canvas);
+                rig.canvas.settle(DT, pattern.trail_secs());
+                if step == 29 || step == 87 {
+                    rig.render_only(pattern, Palette::Aurora, None, None, "sync");
+                }
+            }
+        }
+    }
+    verify_or_update_golden("all_patterns.snap", &frames);
+}
+
+#[test]
+fn terminal_renderer_all_15_palettes_golden() {
+    let mut rig = RendererTestRig::new(40, 16, 0x5EED_0200);
+    for _ in 0..45 {
+        rig.field
+            .step(Pattern::Flow, COVERAGES[3], DT, None, &mut rig.canvas);
+        rig.canvas.settle(DT, Pattern::Flow.trail_secs());
+    }
+    let mut frames = Vec::new();
+    for &palette in Palette::value_variants() {
+        let snap = rig.render_only(
+            Pattern::Flow,
+            palette,
+            None,
+            None,
+            &format!("palette/{}", name(palette)),
+        );
+        assert!(snap.lit_count() > 0);
+        frames.push(snap);
+    }
+    verify_or_update_golden("all_palettes.snap", &frames);
+}
+
+#[test]
+fn terminal_renderer_overlays_and_restoration_golden() {
+    let mut frames = Vec::new();
+    let mut rig = RendererTestRig::new(64, 30, 0x5EED_0600);
+    for _ in 0..60 {
+        rig.field
+            .step(Pattern::BlackHole, COVERAGES[2], DT, None, &mut rig.canvas);
+        rig.canvas.settle(DT, Pattern::BlackHole.trail_secs());
+    }
+
+    frames.push(rig.render_only(
+        Pattern::BlackHole,
+        Palette::Ember,
+        None,
+        None,
+        "overlay/base-canvas",
+    ));
+    frames.push(rig.render_only(
+        Pattern::BlackHole,
+        Palette::Ember,
+        Some(HELP),
+        None,
+        "overlay/notice-help",
+    ));
+    let summary = "black-hole\nember\nspeed 4\ndensity 3\nsound off\npaused";
+    frames.push(rig.render_only(
+        Pattern::BlackHole,
+        Palette::Ember,
+        Some(summary),
+        None,
+        "overlay/notice-summary",
+    ));
+    frames.push(rig.render_only(
+        Pattern::BlackHole,
+        Palette::Ember,
+        None,
+        Some(Menu::Pattern(Pattern::Flow)),
+        "overlay/menu-pattern",
+    ));
+    frames.push(rig.render_only(
+        Pattern::BlackHole,
+        Palette::Vapour,
+        None,
+        Some(Menu::Palette(Palette::Aurora)),
+        "overlay/menu-palette",
+    ));
+    frames.push(rig.render_only(
+        Pattern::BlackHole,
+        Palette::Vapour,
+        None,
+        None,
+        "overlay/restored-after-menu",
+    ));
+
+    verify_or_update_golden("overlays.snap", &frames);
+}
+
+#[test]
+fn terminal_renderer_large_sizes_and_resize_golden() {
+    let mut frames = Vec::new();
+    let cases = [
+        (Pattern::Flow, Palette::Aurora, 120u16, 40u16, 0x5EED_0701),
+        (Pattern::Chladni, Palette::Vapour, 120, 40, 0x5EED_0702),
+        (Pattern::BlackHole, Palette::Ember, 120, 40, 0x5EED_0703),
+        (Pattern::Mandala, Palette::Peacock, 120, 40, 0x5EED_0704),
+        (Pattern::Incense, Palette::Moon, 120, 40, 0x5EED_0705),
+        (Pattern::Halo, Palette::Dusk, 120, 40, 0x5EED_0706),
+        (Pattern::BlackHole, Palette::Ember, 200, 60, 0x5EED_0707),
+        (Pattern::Chladni, Palette::Vapour, 200, 60, 0x5EED_0708),
+    ];
+
+    for (pattern, palette, w, h, seed) in cases {
+        let mut rig = RendererTestRig::new(w, h, seed);
+        for i in 1..=60 {
+            if i == 59 {
+                rig.step_and_render(
+                    pattern,
+                    palette,
+                    COVERAGES[2],
+                    1.0,
+                    DT,
+                    None,
+                    None,
+                    None,
+                    "sync",
+                );
+            } else if i == 60 {
+                let snap = rig.step_and_render(
+                    pattern,
+                    palette,
+                    COVERAGES[2],
+                    1.0,
+                    DT,
+                    None,
+                    None,
+                    None,
+                    &format!("large/{}/{}x{}", name(pattern), w, h),
+                );
+                assert!(snap.lit_count() > 0);
+                frames.push(snap);
+            } else {
+                rig.field
+                    .step(pattern, COVERAGES[2], DT, None, &mut rig.canvas);
+                rig.canvas.settle(DT, pattern.trail_secs());
+            }
+        }
+    }
+    verify_or_update_golden("large_sizes.snap", &frames);
+
+    // Also verify live resize + morph transitions against morph_and_switching.snap.
+    let mut rig = RendererTestRig::new(60, 24, 0x5EED_0300);
+    let mut switch_frames = Vec::new();
+    let sequence = [
+        (Pattern::Flow, 30),
+        (Pattern::Eddies, 30),
+        (Pattern::River, 30),
+        (Pattern::Chladni, 30),
+        (Pattern::Mandala, 30),
+        (Pattern::Harmonograph, 30),
+        (Pattern::BlackHole, 30),
+        (Pattern::Incense, 30),
+    ];
+    let mut total_step = 0usize;
+    for (stage_idx, &(pattern, steps)) in sequence.iter().enumerate() {
+        if stage_idx == 4 {
+            rig.resize(72, 28);
+        }
+        for s in 1..=steps {
+            total_step += 1;
+            let t = total_step as f32 * DT;
+            let sound = Some(Sound::idle(t * 3.0));
+            if s == steps {
+                let snap = rig.step_and_render(
+                    pattern,
+                    Palette::Rainbow,
+                    COVERAGES[2],
+                    SPEEDS[3],
+                    DT,
+                    sound,
+                    None,
+                    None,
+                    &format!("switch/{}/{}", stage_idx, name(pattern)),
+                );
+                assert!(snap.lit_count() > 0);
+                switch_frames.push(snap);
+            } else {
+                rig.field
+                    .step(pattern, COVERAGES[2], DT, sound, &mut rig.canvas);
+                rig.canvas.settle(DT, pattern.trail_secs());
+                if s + 1 == steps {
+                    rig.render_only(pattern, Palette::Rainbow, None, None, "sync");
+                }
+            }
+        }
+    }
+    verify_or_update_golden("morph_and_switching.snap", &switch_frames);
+}
+
+#[test]
+fn terminal_renderer_tiny_terminal_menu_matches_ratatui() {
+    // Exercise the tiny-terminal menu scrolling fallback against ratatui directly.
+    let mut rat = TestRig::new(18, 10, 0x5EED_0888);
+    for _ in 0..20 {
+        rat.field
+            .step(Pattern::Flow, COVERAGES[2], DT, None, &mut rat.canvas);
+        rat.canvas.settle(DT, Pattern::Flow.trail_secs());
+    }
+    let mut fast = RendererTestRig::new(18, 10, 0x5EED_0888);
+    for _ in 0..20 {
+        fast.field
+            .step(Pattern::Flow, COVERAGES[2], DT, None, &mut fast.canvas);
+        fast.canvas.settle(DT, Pattern::Flow.trail_secs());
+    }
+
+    let expected = rat.render_only(
+        Pattern::Incense,
+        Palette::Vapour,
+        None,
+        Some(Menu::Pattern(Pattern::Flow)),
+        true,
+        "tiny-menu",
+    );
+    let actual = fast.render_only(
+        Pattern::Incense,
+        Palette::Vapour,
+        None,
+        Some(Menu::Pattern(Pattern::Flow)),
+        "tiny-menu",
+    );
+    assert_frame_matches(&actual, &expected);
+
+    // Also exercise the non-ASCII notice fallback path against ratatui.
+    let notice = "no sound: café\nline two — ok";
+    let exp_notice = rat.render_only(
+        Pattern::Flow,
+        Palette::Aurora,
+        Some(notice),
+        None,
+        true,
+        "unicode-notice",
+    );
+    let act_notice = fast.render_only(
+        Pattern::Flow,
+        Palette::Aurora,
+        Some(notice),
+        None,
+        "unicode-notice",
+    );
+    assert_frame_matches(&act_notice, &exp_notice);
 }

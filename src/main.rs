@@ -1,19 +1,19 @@
 use std::{
-    io::stdout,
+    io::{Write, stdout},
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use ratatui::{
-    DefaultTerminal, Frame,
     crossterm::{
+        cursor,
         event::{
             self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
             PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute,
-        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement},
+        terminal::{self, supports_keyboard_enhancement},
     },
     layout::{Rect, Size},
 };
@@ -21,12 +21,12 @@ use ratatui::{
 use mote::{
     COVERAGES, HELP, SPEEDS,
     canvas::Canvas,
-    draw_notice,
     field::Field,
     menu::{Menu, index_of},
     name,
     palette::Palette,
     pattern::Pattern,
+    renderer::TerminalRenderer,
     sound::Listener,
 };
 
@@ -75,6 +75,7 @@ struct App {
     speed: usize,
     density: usize,
     paused: bool,
+    dirty: bool,
     reports_releases: bool,
     hold: Option<Hold>,
     menu: Option<Menu>,
@@ -94,6 +95,7 @@ impl App {
             speed: usize::from(args.speed) - 1,
             density: usize::from(args.density) - 1,
             paused: false,
+            dirty: true,
             reports_releases: false,
             hold: None,
             menu: None,
@@ -110,32 +112,61 @@ impl App {
         app
     }
 
-    fn run(&mut self, terminal: &mut DefaultTerminal, fps: u8) -> Result<()> {
+    fn run<W: Write>(&mut self, renderer: &mut TerminalRenderer<W>, fps: u8) -> Result<()> {
         let frame_time = Duration::from_secs(1) / u32::from(fps);
         let mut last_frame = Instant::now();
+        let (cols, rows) = renderer.size();
+        self.fit(Rect::new(0, 0, cols, rows));
+
         loop {
             while event::poll(frame_time.saturating_sub(last_frame.elapsed()))? {
-                if let Event::Key(key) = event::read()?
-                    && !self.on_key(key)
-                {
-                    return Ok(());
+                match event::read()? {
+                    Event::Key(key) => {
+                        if !self.on_key(key) {
+                            return Ok(());
+                        }
+                        self.dirty = true;
+                    }
+                    Event::Resize(cols, rows) => {
+                        self.fit(Rect::new(0, 0, cols, rows));
+                        renderer.resize(cols, rows);
+                        self.dirty = true;
+                    }
+                    _ => {}
                 }
             }
             let dt = last_frame.elapsed().as_secs_f32().min(LONGEST_STEP_SECS);
             last_frame = Instant::now();
 
-            self.follow_output_device();
-            self.open_held_menu();
-            execute!(stdout(), BeginSynchronizedUpdate)?;
-            terminal.draw(|frame| {
-                self.fit(frame.area());
-                if !self.paused {
-                    self.advance(dt);
-                }
-                self.draw(frame);
-            })?;
-            execute!(stdout(), EndSynchronizedUpdate)?;
+            self.tick(dt, renderer)?;
         }
+    }
+
+    /// Advances one frame tick, skipping redraw & flush completely when paused and nothing changed.
+    fn tick<W: Write>(&mut self, dt: f32, renderer: &mut TerminalRenderer<W>) -> Result<bool> {
+        if self.follow_output_device() {
+            self.dirty = true;
+        }
+        if self.open_held_menu() {
+            self.dirty = true;
+        }
+        if self
+            .notice
+            .take_if(|(_, shown)| shown.elapsed() > NOTICE_SECS)
+            .is_some()
+        {
+            self.dirty = true;
+        }
+        if !self.paused {
+            self.advance(dt);
+            self.dirty = true;
+        }
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.render(renderer)?;
+        self.dirty = false;
+        Ok(true)
     }
 
     /// Returns false when it's time to quit.
@@ -244,10 +275,13 @@ impl App {
         self.notify(self.summary());
     }
 
-    fn open_held_menu(&mut self) {
+    fn open_held_menu(&mut self) -> bool {
         if let Some(hold) = self.hold.take_if(|hold| hold.since.elapsed() >= HOLD_SECS) {
             self.menu = Some(hold.menu);
             self.notice = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -281,14 +315,16 @@ impl App {
         }
     }
 
-    fn follow_output_device(&mut self) {
+    fn follow_output_device(&mut self) -> bool {
         if self.device_checked.elapsed() < DEVICE_CHECK_SECS {
-            return;
+            return false;
         }
         self.device_checked = Instant::now();
         if self.listener.as_ref().is_some_and(Listener::is_stale) {
             self.listener = None;
-            self.listen();
+            !self.listen()
+        } else {
+            false
         }
     }
 
@@ -313,18 +349,16 @@ impl App {
         self.canvas.settle(dt, self.pattern.trail_secs());
     }
 
-    fn draw(&mut self, frame: &mut Frame) {
-        let area = frame.area();
-        self.canvas.draw(self.palette, area, frame.buffer_mut());
-
-        self.notice
-            .take_if(|(_, shown)| shown.elapsed() > NOTICE_SECS);
+    fn render<W: Write>(&mut self, renderer: &mut TerminalRenderer<W>) -> Result<()> {
+        renderer.draw_canvas(&self.canvas, self.palette);
         if let Some((text, _)) = &self.notice {
-            draw_notice(text, frame);
+            renderer.draw_notice(text);
         }
         if let Some(menu) = self.menu {
-            menu.draw(self.pattern, self.palette, frame);
+            renderer.draw_menu(menu, self.pattern, self.palette);
         }
+        renderer.flush()?;
+        Ok(())
     }
 }
 
@@ -345,7 +379,8 @@ fn cycle<T: ValueEnum + PartialEq>(current: T, step: isize) -> T {
 fn main() -> Result<()> {
     let args = Args::parse();
     let mut app = App::new(&args);
-    let mut terminal = ratatui::init();
+    let _terminal = ratatui::init();
+    execute!(stdout(), cursor::Hide)?;
     app.reports_releases = supports_keyboard_enhancement().unwrap_or(false);
     if app.reports_releases {
         execute!(
@@ -357,10 +392,14 @@ fn main() -> Result<()> {
             )
         )?;
     }
-    let result = app.run(&mut terminal, args.fps);
+    let (cols, rows) = terminal::size()?;
+    let mut renderer = TerminalRenderer::new(stdout(), cols, rows);
+    let result = app.run(&mut renderer, args.fps);
+    let _ = renderer.reset_style();
     if app.reports_releases {
-        execute!(stdout(), PopKeyboardEnhancementFlags)?;
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
+    let _ = execute!(stdout(), cursor::Show);
     ratatui::restore();
     result
 }
@@ -476,5 +515,38 @@ mod tests {
         press(&mut app, KeyCode::Down);
         assert!(press(&mut app, KeyCode::Esc));
         assert_eq!((app.pattern, app.menu), (Pattern::Drift, None));
+    }
+
+    #[test]
+    fn paused_skips_redraw_until_notice_expires_or_state_changes() {
+        let mut app = app();
+        let mut renderer = TerminalRenderer::new(Vec::<u8>::new(), 40, 12);
+        app.fit(Rect::new(0, 0, 40, 12));
+
+        // Initial running frame renders.
+        assert!(app.tick(1.0 / 30.0, &mut renderer).unwrap());
+        assert!(!renderer.writer_mut().is_empty());
+
+        // Press space to pause (posts summary notice and marks dirty).
+        assert!(press(&mut app, KeyCode::Char(' ')));
+        app.dirty = true;
+        renderer.writer_mut().clear();
+        assert!(app.tick(1.0 / 30.0, &mut renderer).unwrap());
+        assert!(!renderer.writer_mut().is_empty());
+
+        // Next paused frame with no changes skips redraw & writes 0 bytes.
+        renderer.writer_mut().clear();
+        assert!(!app.tick(1.0 / 30.0, &mut renderer).unwrap());
+        assert!(renderer.writer_mut().is_empty());
+
+        // Notice expiry triggers exactly one redraw to clear it, then skips again.
+        app.notice.as_mut().unwrap().1 -= NOTICE_SECS + Duration::from_millis(10);
+        assert!(app.tick(1.0 / 30.0, &mut renderer).unwrap());
+        assert!(!renderer.writer_mut().is_empty());
+        assert!(app.notice.is_none());
+
+        renderer.writer_mut().clear();
+        assert!(!app.tick(1.0 / 30.0, &mut renderer).unwrap());
+        assert!(renderer.writer_mut().is_empty());
     }
 }

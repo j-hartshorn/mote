@@ -7,6 +7,7 @@ pub mod menu;
 pub mod morph;
 pub mod palette;
 pub mod pattern;
+pub mod renderer;
 pub mod sound;
 pub mod swell;
 

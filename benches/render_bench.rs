@@ -10,22 +10,13 @@ use clap::ValueEnum;
 use mote::{
     COVERAGES, HELP, SPEEDS,
     canvas::Canvas,
-    draw_notice,
     field::Field,
     menu::Menu,
     name,
     palette::Palette,
     pattern::Pattern,
+    renderer::TerminalRenderer,
     sound::Sound,
-};
-use ratatui::{
-    Terminal, TerminalOptions, Viewport,
-    backend::CrosstermBackend,
-    crossterm::{
-        execute,
-        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
-    },
-    layout::Rect,
 };
 
 const DT: f32 = 1.0 / 30.0;
@@ -98,36 +89,30 @@ impl Write for SharedSink {
 struct Harness {
     field: Field,
     canvas: Canvas,
-    terminal: Terminal<CrosstermBackend<SharedSink>>,
+    renderer: TerminalRenderer<SharedSink>,
     sink: SharedSink,
-    area: Rect,
+    width: u16,
+    height: u16,
     frame_index: usize,
 }
 
 impl Harness {
     fn new(width: u16, height: u16, seed: u64) -> Self {
         fastrand::seed(seed);
-        let area = Rect::new(0, 0, width, height);
         let mut canvas = Canvas::default();
         canvas.resize(width, height);
         let (cw, ch) = canvas.size();
         let mut field = Field::default();
         field.resize(cw, ch);
         let sink = SharedSink::with_capacity(usize::from(width) * usize::from(height) * 32);
-        let backend = CrosstermBackend::new(sink.clone());
-        let terminal = Terminal::with_options(
-            backend,
-            TerminalOptions {
-                viewport: Viewport::Fixed(area),
-            },
-        )
-        .expect("headless fixed-viewport terminal");
+        let renderer = TerminalRenderer::new(sink.clone(), width, height);
         Self {
             field,
             canvas,
-            terminal,
+            renderer,
             sink,
-            area,
+            width,
+            height,
             frame_index: 0,
         }
     }
@@ -157,7 +142,7 @@ impl Harness {
         }
     }
 
-    /// Runs one full end-to-end frame matching `src/main.rs` lines 147-155 & 323-351.
+    /// Runs one full end-to-end frame matching `src/main.rs` (`App::advance` + `App::render`).
     #[inline(never)]
     fn render_frame_e2e(&mut self, scenario: &Scenario) -> usize {
         let pattern = self.current_pattern(scenario);
@@ -167,36 +152,28 @@ impl Harness {
         let palette = scenario.palette;
         let overlay = scenario.overlay;
 
-        let field = &mut self.field;
-        let canvas = &mut self.canvas;
-
-        execute!(self.sink, BeginSynchronizedUpdate).expect("begin sync");
-
-        self.terminal
-            .draw(|frame| {
-                field.step(
-                    black_box(pattern),
-                    black_box(coverage),
-                    black_box(step_dt),
-                    black_box(sound),
-                    canvas,
-                );
-                canvas.settle(black_box(DT), pattern.trail_secs());
-                canvas.draw(black_box(palette), frame.area(), frame.buffer_mut());
-                match overlay {
-                    OverlayMode::None => {}
-                    OverlayMode::NoticeHelp => draw_notice(HELP, frame),
-                    OverlayMode::MenuPattern => {
-                        Menu::Pattern(Pattern::Flow).draw(pattern, palette, frame);
-                    }
-                    OverlayMode::MenuPalette => {
-                        Menu::Palette(Palette::Aurora).draw(pattern, palette, frame);
-                    }
-                }
-            })
-            .expect("terminal draw");
-
-        execute!(self.sink, EndSynchronizedUpdate).expect("end sync");
+        self.field.step(
+            black_box(pattern),
+            black_box(coverage),
+            black_box(step_dt),
+            black_box(sound),
+            &mut self.canvas,
+        );
+        self.canvas.settle(black_box(DT), pattern.trail_secs());
+        self.renderer.draw_canvas(&self.canvas, black_box(palette));
+        match overlay {
+            OverlayMode::None => {}
+            OverlayMode::NoticeHelp => self.renderer.draw_notice(HELP),
+            OverlayMode::MenuPattern => {
+                self.renderer
+                    .draw_menu(Menu::Pattern(Pattern::Flow), pattern, palette);
+            }
+            OverlayMode::MenuPalette => {
+                self.renderer
+                    .draw_menu(Menu::Palette(Palette::Aurora), pattern, palette);
+            }
+        }
+        self.renderer.flush().expect("renderer flush");
 
         self.frame_index += 1;
 
@@ -220,68 +197,39 @@ impl Harness {
         let palette = scenario.palette;
         let overlay = scenario.overlay;
 
-        let field = &mut self.field;
-        let canvas = &mut self.canvas;
+        let t0 = Instant::now();
+        self.field.step(
+            black_box(pattern),
+            black_box(coverage),
+            black_box(step_dt),
+            black_box(sound),
+            &mut self.canvas,
+        );
+        let t1 = Instant::now();
+        self.canvas.settle(black_box(DT), pattern.trail_secs());
+        let t2 = Instant::now();
+        self.renderer.draw_canvas(&self.canvas, black_box(palette));
+        match overlay {
+            OverlayMode::None => {}
+            OverlayMode::NoticeHelp => self.renderer.draw_notice(HELP),
+            OverlayMode::MenuPattern => {
+                self.renderer
+                    .draw_menu(Menu::Pattern(Pattern::Flow), pattern, palette);
+            }
+            OverlayMode::MenuPalette => {
+                self.renderer
+                    .draw_menu(Menu::Palette(Palette::Aurora), pattern, palette);
+            }
+        }
+        let t3 = Instant::now();
+        self.renderer.flush().expect("renderer flush");
+        let t4 = Instant::now();
 
-        let mut step_dur = Duration::ZERO;
-        let mut settle_dur = Duration::ZERO;
-        let mut draw_dur = Duration::ZERO;
-        let mut lit_cells = 0usize;
-
-        let t_start = Instant::now();
-        execute!(self.sink, BeginSynchronizedUpdate).expect("begin sync");
-
-        let mut t_enter_closure = t_start;
-        let mut t_exit_closure = t_start;
-
-        self.terminal
-            .draw(|frame| {
-                t_enter_closure = Instant::now();
-                field.step(
-                    black_box(pattern),
-                    black_box(coverage),
-                    black_box(step_dt),
-                    black_box(sound),
-                    canvas,
-                );
-                let t1 = Instant::now();
-                canvas.settle(black_box(DT), pattern.trail_secs());
-                let t2 = Instant::now();
-                canvas.draw(black_box(palette), frame.area(), frame.buffer_mut());
-                match overlay {
-                    OverlayMode::None => {}
-                    OverlayMode::NoticeHelp => draw_notice(HELP, frame),
-                    OverlayMode::MenuPattern => {
-                        Menu::Pattern(Pattern::Flow).draw(pattern, palette, frame);
-                    }
-                    OverlayMode::MenuPalette => {
-                        Menu::Palette(Palette::Aurora).draw(pattern, palette, frame);
-                    }
-                }
-                let t3 = Instant::now();
-
-                step_dur = t1 - t_enter_closure;
-                settle_dur = t2 - t1;
-                draw_dur = t3 - t2;
-
-                // Count non-empty cells after stopping draw timer so it isn't billed to draw_dur.
-                // Note: counting happens inside closure before diff/flush, so exclude its time from flush_dur.
-                let t_count_start = Instant::now();
-                lit_cells = frame
-                    .buffer_mut()
-                    .content
-                    .iter()
-                    .filter(|cell| cell.symbol() != " ")
-                    .count();
-                let t_count_end = Instant::now();
-                t_exit_closure = t_count_end;
-                // Keep t_count_start live so compiler doesn't reorder
-                black_box(t_count_start);
-            })
-            .expect("terminal draw");
-
-        execute!(self.sink, EndSynchronizedUpdate).expect("end sync");
-        let t_end = Instant::now();
+        let step_dur = t1 - t0;
+        let settle_dur = t2 - t1;
+        let draw_dur = t3 - t2;
+        let flush_dur = t4 - t3;
+        let lit_cells = self.renderer.last_lit_count();
 
         self.frame_index += 1;
 
@@ -290,7 +238,6 @@ impl Harness {
         let hash = fnv1a_sample(black_box(writer.as_slice()));
         writer.clear();
 
-        let flush_dur = (t_enter_closure - t_start) + (t_end - t_exit_closure);
         let total_dur = step_dur + settle_dur + draw_dur + flush_dur;
         (
             total_dur, step_dur, settle_dur, draw_dur, flush_dur, bytes, lit_cells, hash,
@@ -328,7 +275,7 @@ fn run_scenario(scenario: &Scenario, warmup: usize, frames: usize) -> BenchStats
     );
 
     // Pass B: Identical seed & warmup with per-stage timers, percentiles, and deterministic checksum
-    // (checksum is computed after t_end so it adds zero timing overhead).
+    // (checksum is computed after t4 so it adds zero timing overhead).
     let mut staged_harness = Harness::new(scenario.width, scenario.height, scenario.seed);
     for _ in 0..warmup {
         black_box(staged_harness.render_frame_e2e(scenario));
@@ -364,7 +311,7 @@ fn run_scenario(scenario: &Scenario, warmup: usize, frames: usize) -> BenchStats
     let fps = 1_000_000.0 / e2e_us;
 
     // Sanity check that real cells were drawn (skip if area is 0).
-    let expected_area = usize::from(staged_harness.area.width) * usize::from(staged_harness.area.height);
+    let expected_area = usize::from(staged_harness.width) * usize::from(staged_harness.height);
     assert!(
         expected_area == 0 || sum_lit > 0,
         "scenario {} drew 0 lit cells",

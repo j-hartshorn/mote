@@ -14,3 +14,7 @@ ratatui = { version = "0.30.2", default-features = false, features = ["crossterm
 [[bench]]
 name = "render_bench"
 harness = false
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
