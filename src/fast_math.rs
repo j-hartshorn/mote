@@ -36,17 +36,33 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
     )
 }
 
-/// Four-wide auto-vectorizable `sin_cos`.
+/// Four-wide SIMD `sin_cos` (NEON on aarch64, portable scalar fallback elsewhere).
 #[inline(always)]
 pub fn sin_cos_x4(x: [f32; 4]) -> ([f32; 4], [f32; 4]) {
-    let mut s_out = [0.0; 4];
-    let mut c_out = [0.0; 4];
-    for i in 0..4 {
-        let (s, c) = sin_cos(x[i]);
-        s_out[i] = s;
-        c_out[i] = c;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld1q_f32, vst1q_f32};
+        // SAFETY: `x`, `s_out`, and `c_out` are valid 4-element `f32` arrays; NEON is baseline on aarch64.
+        unsafe {
+            let (s, c) = neon::sin_cos_neon(vld1q_f32(x.as_ptr()));
+            let mut s_out = [0.0f32; 4];
+            let mut c_out = [0.0f32; 4];
+            vst1q_f32(s_out.as_mut_ptr(), s);
+            vst1q_f32(c_out.as_mut_ptr(), c);
+            (s_out, c_out)
+        }
     }
-    (s_out, c_out)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut s_out = [0.0; 4];
+        let mut c_out = [0.0; 4];
+        for i in 0..4 {
+            let (s, c) = sin_cos(x[i]);
+            s_out[i] = s;
+            c_out[i] = c;
+        }
+        (s_out, c_out)
+    }
 }
 
 /// Fast `atan2(y, x)` accurate to `< 2e-7` across all quadrants and axis edge cases.
@@ -76,6 +92,31 @@ pub fn atan2(y: f32, x: f32) -> f32 {
     r.copysign(y)
 }
 
+/// Four-wide SIMD `atan2(y, x)` accurate to `< 2e-7` across all quadrants and axis edge cases.
+#[inline(always)]
+pub fn atan2_x4(y: [f32; 4], x: [f32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld1q_f32, vst1q_f32};
+        // SAFETY: `y`, `x`, and `out` are valid 4-element `f32` arrays; NEON is baseline on aarch64.
+        unsafe {
+            let r = neon::atan2_neon(vld1q_f32(y.as_ptr()), vld1q_f32(x.as_ptr()));
+            let mut out = [0.0f32; 4];
+            vst1q_f32(out.as_mut_ptr(), r);
+            out
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            atan2(y[0], x[0]),
+            atan2(y[1], x[1]),
+            atan2(y[2], x[2]),
+            atan2(y[3], x[3]),
+        ]
+    }
+}
+
 /// Fast `exp(x)` accurate to `< 2e-7` relative error across normal `f32` outputs.
 #[inline(always)]
 pub fn exp(x: f32) -> f32 {
@@ -103,6 +144,26 @@ pub fn exp(x: f32) -> f32 {
     let scale1 = f32::from_bits(((k1 + 127) as u32) << 23);
     let scale2 = f32::from_bits(((k2 + 127) as u32) << 23);
     (poly * scale1) * scale2
+}
+
+/// Four-wide SIMD `exp(x)` accurate to `< 2e-7` relative error across normal `f32` outputs.
+#[inline(always)]
+pub fn exp_x4(x: [f32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{vld1q_f32, vst1q_f32};
+        // SAFETY: `x` and `out` are valid 4-element `f32` arrays; NEON is baseline on aarch64.
+        unsafe {
+            let r = neon::exp_neon(vld1q_f32(x.as_ptr()));
+            let mut out = [0.0f32; 4];
+            vst1q_f32(out.as_mut_ptr(), r);
+            out
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [exp(x[0]), exp(x[1]), exp(x[2]), exp(x[3])]
+    }
 }
 
 /// Fast natural logarithm `ln(x)` accurate to `< 2e-7` for all positive normal `f32` inputs.
@@ -166,6 +227,204 @@ pub fn pow_0_55(x: f32) -> f32 {
     exp(0.55 * ln(x))
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod neon {
+    use super::*;
+    use std::arch::aarch64::*;
+
+    #[inline(always)]
+    pub(crate) unsafe fn sin_cos_neon(x: float32x4_t) -> (float32x4_t, float32x4_t) {
+        unsafe {
+            let k = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(FRAC_2_PI)));
+            let q = vcvtq_s32_f32(k);
+            let mut r = vfmsq_f32(x, k, vdupq_n_f32(PI_2_P1));
+            r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P2));
+            r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P3));
+            r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P4));
+            let s = vmulq_f32(r, r);
+
+            let ps = vfmaq_f32(vdupq_n_f32(8.332_748e-3), s, vdupq_n_f32(-1.958_789e-4));
+            let ps = vfmaq_f32(vdupq_n_f32(-1.666_666_5e-1), s, ps);
+            let sin_r = vfmaq_f32(r, vmulq_f32(r, s), ps);
+
+            let pc = vfmaq_f32(vdupq_n_f32(-1.388_830_3e-3), s, vdupq_n_f32(2.454_794_2e-5));
+            let pc = vfmaq_f32(vdupq_n_f32(4.166_666_4e-2), s, pc);
+            let pc = vfmaq_f32(vdupq_n_f32(-0.5), s, pc);
+            let cos_r = vfmaq_f32(vdupq_n_f32(1.0), s, pc);
+
+            let one_i = vdupq_n_s32(1);
+            let two_i = vdupq_n_s32(2);
+            let swap = vtstq_s32(q, one_i);
+            let sin_base = vbslq_f32(swap, cos_r, sin_r);
+            let cos_base = vbslq_f32(swap, sin_r, cos_r);
+
+            let sin_sign = vshlq_n_u32::<30>(vreinterpretq_u32_s32(vandq_s32(q, two_i)));
+            let cos_sign =
+                vshlq_n_u32::<30>(vreinterpretq_u32_s32(vandq_s32(vaddq_s32(q, one_i), two_i)));
+
+            (
+                vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sin_base), sin_sign)),
+                vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(cos_base), cos_sign)),
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn atan2_neon(y: float32x4_t, x: float32x4_t) -> float32x4_t {
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let ax = vabsq_f32(x);
+            let ay = vabsq_f32(y);
+            let mn = vminq_f32(ax, ay);
+            let mx = vmaxq_f32(ax, ay);
+            let nonzero = vcgtq_f32(mx, zero);
+            let t = vbslq_f32(nonzero, vdivq_f32(mn, mx), zero);
+            let s = vmulq_f32(t, t);
+            let s2 = vmulq_f32(s, s);
+            let s4 = vmulq_f32(s2, s2);
+
+            // Estrin's scheme for degree-17 odd minimax polynomial (4 parallel FMA levels).
+            let p01 = vfmaq_f32(vdupq_n_f32(-3.333_332_2e-1), s, vdupq_n_f32(1.999_868_1e-1));
+            let p23 = vfmaq_f32(vdupq_n_f32(-1.425_704_5e-1), s, vdupq_n_f32(1.086_575_9e-1));
+            let p45 = vfmaq_f32(vdupq_n_f32(-8.009_682e-2), s, vdupq_n_f32(4.891_432e-2));
+            let p67 = vfmaq_f32(vdupq_n_f32(-2.002_674_7e-2), s, vdupq_n_f32(3.866_739e-3));
+
+            let p03 = vfmaq_f32(p01, s2, p23);
+            let p47 = vfmaq_f32(p45, s2, p67);
+            let p = vfmaq_f32(p03, s4, p47);
+
+            let mut r = vfmaq_f32(t, vmulq_f32(t, s), p);
+            let gt_mask = vcgtq_f32(ay, ax);
+            r = vbslq_f32(gt_mask, vsubq_f32(vdupq_n_f32(FRAC_PI_2), r), r);
+            let neg_x = vcltq_f32(x, zero);
+            r = vbslq_f32(neg_x, vsubq_f32(vdupq_n_f32(PI), r), r);
+
+            // copysign(r, y)
+            let sign_mask = vdupq_n_u32(0x8000_0000);
+            vbslq_f32(sign_mask, y, r)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn exp_neon(x: float32x4_t) -> float32x4_t {
+        unsafe {
+            let lo = vdupq_n_f32(-103.972_08);
+            let hi = vdupq_n_f32(88.722_84);
+            let under = vcltq_f32(x, lo);
+            let over = vcgtq_f32(x, hi);
+            let xc = vminq_f32(vmaxq_f32(x, lo), hi);
+
+            let k = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(INV_LN_2)));
+            let r = vfmsq_f32(
+                vfmsq_f32(xc, k, vdupq_n_f32(LN2_HI)),
+                k,
+                vdupq_n_f32(LN2_LO),
+            );
+
+            let p = vfmaq_f32(vdupq_n_f32(8.363_173e-3), r, vdupq_n_f32(1.392_617_6e-3));
+            let p = vfmaq_f32(vdupq_n_f32(4.166_655_5e-2), r, p);
+            let p = vfmaq_f32(vdupq_n_f32(1.666_657_7e-1), r, p);
+            let p = vfmaq_f32(vdupq_n_f32(0.5), r, p);
+            let poly = vfmaq_f32(vaddq_f32(vdupq_n_f32(1.0), r), vmulq_f32(r, r), p);
+
+            let ki = vcvtq_s32_f32(k);
+            let k1 = vshrq_n_s32::<1>(ki);
+            let k2 = vsubq_s32(ki, k1);
+            let bias = vdupq_n_s32(127);
+            let scale1 = vreinterpretq_f32_u32(vshlq_n_u32::<23>(vreinterpretq_u32_s32(
+                vaddq_s32(k1, bias),
+            )));
+            let scale2 = vreinterpretq_f32_u32(vshlq_n_u32::<23>(vreinterpretq_u32_s32(
+                vaddq_s32(k2, bias),
+            )));
+
+            let mut res = vmulq_f32(vmulq_f32(poly, scale1), scale2);
+            res = vbslq_f32(under, vdupq_n_f32(0.0), res);
+            vbslq_f32(over, vdupq_n_f32(f32::INFINITY), res)
+        }
+    }
+
+    /// Four-wide NEON `ln(x)` for positive normal `x >= f32::MIN_POSITIVE`.
+    #[inline(always)]
+    pub(crate) unsafe fn ln_pos_neon(x: float32x4_t) -> float32x4_t {
+        unsafe {
+            let offset = vdupq_n_u32(0x3f80_0000 - 0x3f35_04f3);
+            let b = vreinterpretq_u32_f32(x);
+            let adj = vaddq_u32(b, offset);
+            let e = vsubq_s32(
+                vreinterpretq_s32_u32(vshrq_n_u32::<23>(adj)),
+                vdupq_n_s32(127),
+            );
+            let m_bits = vsubq_u32(
+                vorrq_u32(
+                    vandq_u32(adj, vdupq_n_u32(0x007f_ffff)),
+                    vdupq_n_u32(0x3f80_0000),
+                ),
+                offset,
+            );
+            let m = vreinterpretq_f32_u32(m_bits);
+            let one = vdupq_n_f32(1.0);
+            let u = vdivq_f32(vsubq_f32(m, one), vaddq_f32(m, one));
+            let s = vmulq_f32(u, u);
+            let p = vfmaq_f32(vdupq_n_f32(2.0 / 7.0), s, vdupq_n_f32(2.0 / 9.0));
+            let p = vfmaq_f32(vdupq_n_f32(2.0 / 5.0), s, p);
+            let p = vfmaq_f32(vdupq_n_f32(2.0 / 3.0), s, p);
+            let p = vfmaq_f32(vdupq_n_f32(2.0), s, p);
+            let poly = vmulq_f32(u, p);
+            let ef = vcvtq_f32_s32(e);
+            vfmaq_f32(
+                vfmaq_f32(poly, ef, vdupq_n_f32(LN2_LO)),
+                ef,
+                vdupq_n_f32(LN2_HI),
+            )
+        }
+    }
+
+    /// Four-wide NEON `acos(x)` for `x` in `[-1, 1]`.
+    #[inline(always)]
+    pub(crate) unsafe fn acos_neon(x: float32x4_t) -> float32x4_t {
+        unsafe {
+            let one = vdupq_n_f32(1.0);
+            let ax = vminq_f32(vabsq_f32(x), one);
+            let ax2 = vmulq_f32(ax, ax);
+            let ax4 = vmulq_f32(ax2, ax2);
+
+            let p01 = vfmaq_f32(vdupq_n_f32(FRAC_PI_2), ax, vdupq_n_f32(-2.145_981_5e-1));
+            let p23 = vfmaq_f32(vdupq_n_f32(8.896_885e-2), ax, vdupq_n_f32(-5.011_430_4e-2));
+            let p45 = vfmaq_f32(
+                vdupq_n_f32(3.072_212_3e-2),
+                ax,
+                vdupq_n_f32(-1.684_105_2e-2),
+            );
+            let p67 = vfmaq_f32(
+                vdupq_n_f32(6.491_521_4e-3),
+                ax,
+                vdupq_n_f32(-1.211_737_8e-3),
+            );
+
+            let p03 = vfmaq_f32(p01, ax2, p23);
+            let p47 = vfmaq_f32(p45, ax2, p67);
+            let p = vfmaq_f32(p03, ax4, p47);
+
+            let r = vmulq_f32(vsqrtq_f32(vsubq_f32(one, ax)), p);
+            let neg = vcltq_f32(x, vdupq_n_f32(0.0));
+            vbslq_f32(neg, vsubq_f32(vdupq_n_f32(PI), r), r)
+        }
+    }
+
+    /// Four-wide NEON `x.powf(0.55)` for non-negative `x`.
+    #[inline(always)]
+    pub(crate) unsafe fn pow_0_55_neon(x: float32x4_t) -> float32x4_t {
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let pos = vcgtq_f32(x, zero);
+            let safe_x = vmaxq_f32(x, vdupq_n_f32(f32::MIN_POSITIVE));
+            let val = exp_neon(vmulq_f32(vdupq_n_f32(0.55), ln_pos_neon(safe_x)));
+            vbslq_f32(pos, val, zero)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,7 +437,6 @@ mod tests {
         let mut max_sin_err = 0.0f32;
         let mut max_cos_err = 0.0f32;
 
-        // Dense sweep across [-4*TAU, 4*TAU]
         for i in -20_000..=20_000 {
             let x = i as f32 * (4.0 * TAU / 20_000.0);
             let (s, c) = sin_cos(x);
@@ -187,7 +445,6 @@ mod tests {
             max_cos_err = max_cos_err.max((c - rc).abs());
         }
 
-        // Large angles & special points
         let specials = [
             0.0, -0.0, FRAC_PI_2, -FRAC_PI_2, PI, -PI, TAU, -TAU, 100.0, -100.0, 1_000.0, -1_000.0,
             12_345.678, -54_321.25, 99_999.5, -99_999.5,
@@ -251,10 +508,36 @@ mod tests {
     }
 
     #[test]
+    fn atan2_x4_accuracy_and_edges() {
+        let mut max_err = 0.0f32;
+        for i in -500..=500 {
+            let a = i as f32 * 0.09;
+            let ys = [a, -a, a + 1.3, 0.0];
+            let xs = [a * 0.7 - 2.1, a + 0.5, 0.0, -1.0];
+            let got = atan2_x4(ys, xs);
+            for lane in 0..4 {
+                let expected = ys[lane].atan2(xs[lane]);
+                max_err = max_err.max((got[lane] - expected).abs());
+            }
+        }
+        let edge_got = atan2_x4([0.0, -0.0, 1.0, -1.0], [0.0, -1.0, 0.0, 0.0]);
+        let edge_exp = [
+            0.0_f32.atan2(0.0),
+            (-0.0_f32).atan2(-1.0),
+            1.0_f32.atan2(0.0),
+            (-1.0_f32).atan2(0.0),
+        ];
+        for lane in 0..4 {
+            max_err = max_err.max((edge_got[lane] - edge_exp[lane]).abs());
+        }
+        assert!(max_err < MAX_ERR, "atan2_x4 max_err={max_err}");
+    }
+
+    #[test]
     fn exp_accuracy_and_bounds() {
         let mut max_rel_err = 0.0f32;
         for i in -8000..=8000 {
-            let x = i as f32 * 0.01; // [-80, 80]
+            let x = i as f32 * 0.01;
             let got = exp(x);
             let expected = x.exp();
             let rel = (got - expected).abs() / expected.max(f32::MIN_POSITIVE);
@@ -263,7 +546,6 @@ mod tests {
         assert_eq!(exp(0.0), 1.0);
         assert_eq!(exp(-120.0), 0.0);
         assert!(exp(100.0).is_infinite());
-        // Near f32::MAX (k = 128 boundary)
         let near_max = exp(88.5);
         let expected_max = 88.5_f32.exp();
         assert!((near_max - expected_max).abs() / expected_max < MAX_ERR);
@@ -271,9 +553,29 @@ mod tests {
     }
 
     #[test]
+    fn exp_x4_accuracy_and_bounds() {
+        let mut max_rel_err = 0.0f32;
+        for i in -2000..=2000 {
+            let base = i as f32 * 0.04;
+            let xs = [base, base + 0.01, base - 0.02, base * 0.5];
+            let got = exp_x4(xs);
+            for lane in 0..4 {
+                let expected = xs[lane].exp();
+                let rel = (got[lane] - expected).abs() / expected.max(f32::MIN_POSITIVE);
+                max_rel_err = max_rel_err.max(rel);
+            }
+        }
+        let bounds = exp_x4([0.0, -120.0, 100.0, 88.5]);
+        assert_eq!(bounds[0], 1.0);
+        assert_eq!(bounds[1], 0.0);
+        assert!(bounds[2].is_infinite());
+        assert!((bounds[3] - 88.5_f32.exp()).abs() / 88.5_f32.exp() < MAX_ERR);
+        assert!(max_rel_err < MAX_ERR, "exp_x4 max_rel_err={max_rel_err}");
+    }
+
+    #[test]
     fn ln_accuracy_and_edges() {
         let mut max_err = 0.0f32;
-        // Covers [1e-6, 1e6] logarithmically plus dense [0.0005, 10.0]
         for i in 0..=20_000 {
             let x = 10.0_f32.powf(-6.0 + 12.0 * (i as f32 / 20_000.0));
             let got = ln(x);
