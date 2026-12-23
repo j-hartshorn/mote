@@ -378,7 +378,7 @@ fn build_scenarios(sizes: &[(u16, u16)]) -> Vec<Scenario> {
         BASE_SEED + seed_counter
     };
 
-    // 1. All 22 patterns at each terminal size (default density=3, speed=4, palette=Aurora, silent).
+    // 1. All 23 patterns at each terminal size (default density=3, speed=4, palette=Aurora, silent).
     for &(w, h) in sizes {
         for &pattern in Pattern::value_variants() {
             scenarios.push(Scenario {
@@ -666,8 +666,8 @@ fn main() {
         .filter(|r| r.label.starts_with("overlay/") || r.label.starts_with("transition/"))
         .collect();
 
-    print_table("All 22 Patterns @ 120x40 (density=3, speed=4)", &pat_120);
-    print_table("All 22 Patterns @ 200x60 (density=3, speed=4)", &pat_200);
+    print_table("All 23 Patterns @ 120x40 (density=3, speed=4)", &pat_120);
+    print_table("All 23 Patterns @ 200x60 (density=3, speed=4)", &pat_200);
     print_table("Active Sound + Swell Scenarios", &sound_rows);
     print_table("High Density (density=5, coverage=0.035) Scenarios", &dense_rows);
     print_table("Overlays & Pattern/Morph Transitions", &misc_rows);

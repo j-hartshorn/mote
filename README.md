@@ -26,7 +26,7 @@ mote
 | <img src="assets/flow.gif" alt="flow pattern" width="200"> | <img src="assets/mandala.gif" alt="mandala pattern" width="200"> | <img src="assets/borealis.gif" alt="borealis pattern" width="200"> | <img src="assets/waterfall.gif" alt="waterfall pattern" width="200"> |
 | **flow**<br>ribbons on a slow current | **mandala**<br>the plate, but round | **borealis**<br>no flight to Tromsø needed | **waterfall**<br>a spectrogram, falling |
 
-Also: `drift` `orbit` `waves` `rain` `fireflies` `ripples` `helix` `breathe` `lanterns` `halo` `reeds` `eddies` `harmonograph` `black-hole`
+Also: `drift` `orbit` `waves` `rain` `fireflies` `ripples` `helix` `breathe` `lanterns` `halo` `reeds` `eddies` `harmonograph` `black-hole` `lorenz`
 
 And fifteen palettes to pour over them:
 

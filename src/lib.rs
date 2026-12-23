@@ -4,6 +4,7 @@ pub mod fast_math;
 pub mod field;
 pub mod history;
 pub mod incense;
+pub mod lorenz;
 pub mod menu;
 pub mod morph;
 pub mod palette;

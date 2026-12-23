@@ -1786,7 +1786,7 @@
 31	29	⡀	rgb:50,17,15	reset	0
 52	29	⠂	rgb:40,14,17	reset	0
 # end
-# frame	overlay/menu-pattern	64x30	lit=747	hash=00a067b0904b012c
+# frame	overlay/menu-pattern	64x30	lit=767	hash=e63d9a6255157854
 4	1	⠠	rgb:36,12,14	reset	0
 32	1	⠄	rgb:79,28,20	reset	0
 18	2	⠐	rgb:62,21,20	reset	0
@@ -2508,28 +2508,48 @@
 40	25	 	gray	reset	0
 41	25	│	darkgray	reset	0
 18	26	⠠	rgb:52,18,18	reset	0
-22	26	╰	darkgray	reset	0
-23	26	─	darkgray	reset	0
-24	26	─	darkgray	reset	0
-25	26	─	darkgray	reset	0
-26	26	─	darkgray	reset	0
-27	26	─	darkgray	reset	0
-28	26	─	darkgray	reset	0
-29	26	─	darkgray	reset	0
-30	26	─	darkgray	reset	0
-31	26	─	darkgray	reset	0
-32	26	─	darkgray	reset	0
-33	26	─	darkgray	reset	0
-34	26	─	darkgray	reset	0
-35	26	─	darkgray	reset	0
-36	26	─	darkgray	reset	0
-37	26	─	darkgray	reset	0
-38	26	─	darkgray	reset	0
-39	26	─	darkgray	reset	0
-40	26	─	darkgray	reset	0
-41	26	╯	darkgray	reset	0
+22	26	│	darkgray	reset	0
+23	26	 	gray	reset	0
+24	26	 	gray	reset	0
+25	26	l	gray	reset	0
+26	26	o	gray	reset	0
+27	26	r	gray	reset	0
+28	26	e	gray	reset	0
+29	26	n	gray	reset	0
+30	26	z	gray	reset	0
+31	26	 	gray	reset	0
+32	26	 	gray	reset	0
+33	26	 	gray	reset	0
+34	26	 	gray	reset	0
+35	26	 	gray	reset	0
+36	26	 	gray	reset	0
+37	26	 	gray	reset	0
+38	26	 	gray	reset	0
+39	26	 	gray	reset	0
+40	26	 	gray	reset	0
+41	26	│	darkgray	reset	0
 56	26	⠈	rgb:40,14,17	reset	0
 63	26	⡀	rgb:52,18,18	reset	0
+22	27	╰	darkgray	reset	0
+23	27	─	darkgray	reset	0
+24	27	─	darkgray	reset	0
+25	27	─	darkgray	reset	0
+26	27	─	darkgray	reset	0
+27	27	─	darkgray	reset	0
+28	27	─	darkgray	reset	0
+29	27	─	darkgray	reset	0
+30	27	─	darkgray	reset	0
+31	27	─	darkgray	reset	0
+32	27	─	darkgray	reset	0
+33	27	─	darkgray	reset	0
+34	27	─	darkgray	reset	0
+35	27	─	darkgray	reset	0
+36	27	─	darkgray	reset	0
+37	27	─	darkgray	reset	0
+38	27	─	darkgray	reset	0
+39	27	─	darkgray	reset	0
+40	27	─	darkgray	reset	0
+41	27	╯	darkgray	reset	0
 34	28	⡀	rgb:62,21,20	reset	0
 51	28	⢀	rgb:40,14,17	reset	0
 31	29	⡀	rgb:50,17,15	reset	0

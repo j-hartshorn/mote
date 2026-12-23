@@ -424,7 +424,7 @@ mod tests {
     fn patterns_cycle_both_ways() {
         let mut app = app();
         press(&mut app, KeyCode::Char('P'));
-        assert_eq!(app.pattern, Pattern::Incense);
+        assert_eq!(app.pattern, Pattern::Lorenz);
         press(&mut app, KeyCode::Char('p'));
         assert_eq!(app.pattern, Pattern::Flow);
     }
@@ -484,7 +484,7 @@ mod tests {
         let mut app = app();
         hold_for(&mut app, KeyCode::Char('P'), Duration::ZERO);
         release(&mut app, KeyCode::Char('p'));
-        assert_eq!(app.pattern, Pattern::Incense);
+        assert_eq!(app.pattern, Pattern::Lorenz);
         assert!(app.hold.is_none());
     }
 

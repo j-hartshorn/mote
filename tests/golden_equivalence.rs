@@ -805,6 +805,7 @@ fn enum_variants_order_and_metadata_invariants() {
             "mandala",
             "harmonograph",
             "incense",
+            "lorenz",
         ]
     );
 
@@ -822,7 +823,7 @@ fn enum_variants_order_and_metadata_invariants() {
 }
 
 #[test]
-fn all_22_patterns_golden() {
+fn all_23_patterns_golden() {
     let mut frames = Vec::new();
     for (idx, &pattern) in Pattern::value_variants().iter().enumerate() {
         let mut rig = TestRig::new(60, 24, 0x5EED_0100 + idx as u64);
@@ -1521,7 +1522,7 @@ impl RendererTestRig {
 }
 
 #[test]
-fn terminal_renderer_all_22_patterns_golden() {
+fn terminal_renderer_all_23_patterns_golden() {
     let mut frames = Vec::new();
     for (idx, &pattern) in Pattern::value_variants().iter().enumerate() {
         let mut rig = RendererTestRig::new(60, 24, 0x5EED_0100 + idx as u64);

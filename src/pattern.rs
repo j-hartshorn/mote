@@ -17,6 +17,7 @@ use crate::{
     },
     history::History,
     incense::{self, IncenseFrame},
+    lorenz::LorenzFrame,
     morph::Morph,
     sound::Sound,
 };
@@ -67,6 +68,8 @@ pub enum Pattern {
     Harmonograph,
     /// A thread of smoke that rises, then rolls over into curls
     Incense,
+    /// The butterfly traced by the Lorenz attractor, never quite repeating
+    Lorenz,
 }
 
 impl Pattern {
@@ -94,6 +97,7 @@ impl Pattern {
             Self::Mandala => 0.5,
             Self::Harmonograph => 0.6,
             Self::Incense => 0.9,
+            Self::Lorenz => 0.8,
         }
     }
 
@@ -122,6 +126,7 @@ impl Pattern {
             Self::Mandala => 3.0,
             Self::Harmonograph => 2.0,
             Self::Incense => 3.0,
+            Self::Lorenz => 2.0,
         }
     }
 
@@ -129,7 +134,7 @@ impl Pattern {
     pub fn quietest_share(self) -> f32 {
         match self {
             _ if self.draws_sound() => 1.0,
-            Self::Chladni | Self::Mandala | Self::Harmonograph => 0.6,
+            Self::Chladni | Self::Mandala | Self::Harmonograph | Self::Lorenz => 0.6,
             _ => 0.35,
         }
     }
@@ -244,6 +249,7 @@ impl Pattern {
             Self::BlackHole => glide(particle, space, |space| black_hole::place(particle, space)),
             Self::Incense => glide(particle, space, |space| incense::place(particle, space)),
             Self::Harmonograph => glide(particle, space, |space| on_curve(particle, space, morph)),
+            Self::Lorenz => glide(particle, space, |space| LorenzFrame::new(space).place(phase)),
         }
     }
 
@@ -278,6 +284,7 @@ impl Pattern {
                     * arrival(particle, incense::place(particle, space))
             }
             Self::Harmonograph => arrival(particle, on_curve(particle, space, morph)),
+            Self::Lorenz => arrival(particle, LorenzFrame::new(space).place(phase)),
             Self::Helix => 0.6 + 0.4 * helix_angle(particle, time).cos(),
             Self::Borealis => {
                 let sway = (x * 0.035 + time * 0.12).sin() + 0.5 * (x * 0.08 - time * 0.2).sin();
@@ -366,6 +373,7 @@ impl Pattern {
             Self::Harmonograph => {
                 step_harmonograph_soa(particles, space, &memory.morph, dt, share, sound, canvas)
             }
+            Self::Lorenz => step_lorenz_soa(particles, space, dt, share, sound, canvas),
         }
     }
 }
@@ -1875,6 +1883,48 @@ fn step_harmonograph_soa(
             let (vx, vy) = glide_from_xy(x, y, now, soon);
             let shimmer = if visible {
                 arrival_fast_xy(x, y, now)
+            } else {
+                0.0
+            };
+            (vx, vy, shimmer)
+        },
+    );
+}
+
+#[inline(never)]
+fn step_lorenz_soa(
+    particles: &mut ParticleSoA,
+    space: Space,
+    dt: f32,
+    share: f32,
+    sound: Option<Sound>,
+    canvas: &mut Canvas,
+) {
+    let now = LorenzFrame::new(space);
+    let soon = LorenzFrame::new(Space {
+        time: space.time + LOOK_AHEAD_SECS,
+        ..space
+    });
+    let unit = 35.0 * dt <= 1.0;
+    step_lit_soa::<false, _, _>(
+        particles,
+        space,
+        dt,
+        share,
+        sound,
+        unit,
+        canvas,
+        |xs, ys, _, phs| {
+            let (now_x, now_y) = now.place_x4(phs);
+            let (soon_x, soon_y) = soon.place_x4(phs);
+            let (vx, vy) = glide_from_x4(xs, ys, now_x, now_y, soon_x, soon_y);
+            (vx, vy, arrival_fast_x4(xs, ys, now_x, now_y))
+        },
+        |x, y, _, phase, visible| {
+            let place = now.place(phase);
+            let (vx, vy) = glide_from_xy(x, y, place, soon.place(phase));
+            let shimmer = if visible {
+                arrival_fast_xy(x, y, place)
             } else {
                 0.0
             };
@@ -3438,6 +3488,7 @@ mod tests {
                     | Pattern::Mandala
                     | Pattern::Harmonograph
                     | Pattern::Incense
+                    | Pattern::Lorenz
             ) {
                 continue;
             }
