@@ -94,10 +94,7 @@ impl Canvas {
         self.active_bits = vec![0; word_count];
         self.deposited_bits = vec![0; word_count];
         self.visible_cells.clear();
-        if self.visible_cells.capacity() < cell_count {
-            self.visible_cells
-                .reserve(cell_count - self.visible_cells.capacity());
-        }
+        self.visible_cells.reserve(cell_count);
     }
 
     pub fn size(&self) -> (f32, f32) {
@@ -141,10 +138,7 @@ impl Canvas {
         if cell_count == 0 {
             return;
         }
-        if self.visible_cells.capacity() < cell_count {
-            self.visible_cells
-                .reserve(cell_count - self.visible_cells.capacity());
-        }
+        self.visible_cells.reserve(cell_count);
 
         #[cfg(target_arch = "aarch64")]
         // SAFETY: aarch64 always has NEON; all pointers are in-bounds for `cell_count`
@@ -1023,9 +1017,20 @@ mod tests {
         assert_eq!(offset_buf[(5, 2)], full_buf[(0, 0)]);
         assert_eq!(offset_buf[(5 + 65, 2 + 2)], full_buf[(65, 2)]);
 
-        // Resize clears visible_cells cleanly.
-        canvas.resize(10, 5);
-        assert_eq!(canvas.grid_size(), (10, 5));
+        // Resize clears visible_cells cleanly, and resizing up reserves full capacity.
+        canvas.resize(60, 24);
+        assert_eq!(canvas.grid_size(), (60, 24));
         assert!(canvas.visible_cells().is_empty());
+
+        canvas.resize(72, 28);
+        assert_eq!(canvas.grid_size(), (72, 28));
+        assert!(canvas.visible_cells.capacity() >= 72 * 28);
+        for row in 0..28 {
+            for col in 0..72 {
+                canvas.deposit((col * 2) as f32, (row * 4) as f32, 1.0, 0.5);
+            }
+        }
+        canvas.settle(1.0, 1.0);
+        assert_eq!(canvas.visible_cells().len(), 72 * 28);
     }
 }
