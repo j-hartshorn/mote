@@ -29,7 +29,7 @@ mote --sound
 
 **Spectrogram patterns:** waterfall, halo, ridges, reeds. These draw the sound itself, coloured by loudness. With sound off, they show slow, made-up shapes.
 
-**Morphing patterns:** eddies, river, chladni, petals. These never stop evolving, and the balance of low and high pitches steers them. Bass brings out broad shapes and treble brings out fine ones.
+**Morphing patterns:** eddies, river, chladni, mandala, harmonograph. These never stop evolving, and the balance of low and high pitches steers them. Bass brings out broad shapes and treble brings out fine ones.
 
 **Colours:** aurora, ocean, dusk, ember, forest, sakura, sand, moon
 

@@ -5,6 +5,7 @@ use clap::ValueEnum;
 use crate::{
     field::{Memory, Particle, Space},
     history::History,
+    morph::Morph,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -45,8 +46,10 @@ pub enum Pattern {
     River,
     /// Sand gathering on the still lines of a vibrating plate
     Chladni,
-    /// Paths around a flower whose petals follow the sound
-    Petals,
+    /// Sand on a round plate, gathering into rosettes
+    Mandala,
+    /// A looping curve drawn by swinging pendulums
+    Harmonograph,
 }
 
 impl Pattern {
@@ -70,7 +73,8 @@ impl Pattern {
             Self::Eddies => 1.2,
             Self::River => 1.0,
             Self::Chladni => 0.5,
-            Self::Petals => 1.0,
+            Self::Mandala => 0.5,
+            Self::Harmonograph => 0.6,
         }
     }
 
@@ -95,7 +99,8 @@ impl Pattern {
             Self::Eddies => 0.6,
             Self::River => 0.6,
             Self::Chladni => 3.0,
-            Self::Petals => 0.7,
+            Self::Mandala => 3.0,
+            Self::Harmonograph => 2.0,
         }
     }
 
@@ -103,7 +108,7 @@ impl Pattern {
     pub fn quietest_share(self) -> f32 {
         match self {
             _ if self.draws_sound() => 1.0,
-            Self::Chladni => 0.6,
+            Self::Chladni | Self::Mandala | Self::Harmonograph => 0.6,
             _ => 0.35,
         }
     }
@@ -208,16 +213,9 @@ impl Pattern {
                 let (vx, vy) = morph.meander(x, y, space);
                 (vx * 8.0, vy * 8.0 + 11.0)
             }
-            Self::Chladni => {
-                let (dx, dy) = morph.to_still_line(x, y, space);
-                let pace = 7.0 / (7.0 + dx.hypot(dy));
-                (dx * pace, dy * pace)
-            }
-            Self::Petals => {
-                let (vx, vy) = morph.petals(nx, ny, space);
-                let pace = 4.0 + 2.5 * depth;
-                (vx * pace, vy * pace)
-            }
+            Self::Chladni => sand_drift(morph.to_still_line(x, y, space)),
+            Self::Mandala => sand_drift(morph.to_still_rosette(x, y, space)),
+            Self::Harmonograph => glide(particle, on_curve(particle, space, morph)),
         }
     }
 
@@ -231,7 +229,7 @@ impl Pattern {
             height,
             time,
         } = space;
-        let history = &memory.history;
+        let Memory { history, morph, .. } = memory;
         match self {
             Self::Orbit => {
                 let (nx, ny) = space.centred(particle);
@@ -243,6 +241,7 @@ impl Pattern {
                 pulse.max(0.0).powi(2)
             }
             Self::Ripples => ripples(x, y, space),
+            Self::Harmonograph => arrival(particle, on_curve(particle, space, morph)),
             Self::Helix => 0.6 + 0.4 * helix_angle(particle, time).cos(),
             Self::Borealis => {
                 let sway = (x * 0.035 + time * 0.12).sin() + 0.5 * (x * 0.08 - time * 0.2).sin();
@@ -279,7 +278,7 @@ impl Pattern {
             | Self::Eddies
             | Self::River
             | Self::Chladni
-            | Self::Petals => 1.0,
+            | Self::Mandala => 1.0,
         }
     }
 }
@@ -298,6 +297,35 @@ fn ridge_level(particle: &Particle, space: Space, history: &History) -> f32 {
     let across = particle.x / space.width;
     let taper = (across * PI).sin();
     taper * history.level(rows_behind * ROW_DELAY_SECS, across)
+}
+
+fn sand_drift((dx, dy): (f32, f32)) -> (f32, f32) {
+    let pace = 7.0 / (7.0 + dx.hypot(dy));
+    (dx * pace, dy * pace)
+}
+
+/// Heads for a moving place, for patterns that say where a particle belongs.
+fn glide(particle: &Particle, place: (f32, f32)) -> (f32, f32) {
+    const TOP_SPEED: f32 = 35.0;
+    let (dx, dy) = (place.0 - particle.x, place.1 - particle.y);
+    let pace = 4.0_f32.min(TOP_SPEED / dx.hypot(dy).max(0.01));
+    (dx * pace, dy * pace)
+}
+
+/// Keeps particles dark until they're nearly where they belong.
+fn arrival(particle: &Particle, place: (f32, f32)) -> f32 {
+    let away = (place.0 - particle.x).hypot(place.1 - particle.y);
+    (-(away - 5.0).max(0.0) / 3.0).exp()
+}
+
+fn on_curve(particle: &Particle, space: Space, morph: &Morph) -> (f32, f32) {
+    let strand = (particle.depth * 6.0).floor();
+    let (across, down) = morph.pendulums(particle.phase + space.time * 0.03);
+    let size = 1.0 - 0.05 * strand;
+    (
+        space.width * (0.5 + 0.47 * size * across),
+        space.height * (0.5 + 0.47 * size * down),
+    )
 }
 
 fn wave_rows(height: f32) -> f32 {
@@ -390,7 +418,12 @@ mod tests {
         for pattern in Pattern::value_variants() {
             if matches!(
                 pattern,
-                Pattern::Waves | Pattern::Helix | Pattern::Breathe | Pattern::Chladni
+                Pattern::Waves
+                    | Pattern::Helix
+                    | Pattern::Breathe
+                    | Pattern::Chladni
+                    | Pattern::Mandala
+                    | Pattern::Harmonograph
             ) {
                 continue;
             }

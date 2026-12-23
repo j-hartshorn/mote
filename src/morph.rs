@@ -107,8 +107,58 @@ impl Morph {
     /// Sand on a vibrating plate: the way to the nearest line that stays still.
     pub fn to_still_line(&self, x: f32, y: f32, space: Space) -> (f32, f32) {
         let (height, slope) = self.plate(x, y, space);
-        let steepness = slope.0 * slope.0 + slope.1 * slope.1 + 2e-4;
-        (-height * slope.0 / steepness, -height * slope.1 / steepness)
+        downhill(height, slope)
+    }
+
+    /// Sand on round plates, as many as fit, settling into rosettes with six-fold symmetry.
+    pub fn to_still_rosette(&self, x: f32, y: f32, space: Space) -> (f32, f32) {
+        let from_middle = |position: f32, length: f32, across: f32| {
+            let plate = length / (length / across).round().max(1.0);
+            (position % plate) - plate / 2.0
+        };
+        let across = space.width.min(space.height);
+        let (x, y) = (
+            from_middle(x, space.width, across),
+            from_middle(y, space.height, across),
+        );
+        let distance = x.hypot(y).max(0.5);
+        let angle = y.atan2(x);
+        let (mut height, mut outward, mut around) = (0.0, 0.0, 0.0);
+        for (wave, strength) in self.strengths.iter().enumerate() {
+            let strength = strength * (self.turns[wave] * TAU / PLATE_SLOWDOWN).cos();
+            let k = TAU / wavelength(wave, across, across * 0.3);
+            let (sin_out, cos_out) = (k * distance + wave as f32).sin_cos();
+            let folds = (wave % 3 * 6) as f32;
+            let (sin_around, cos_around) = (folds * angle).sin_cos();
+            // Waves with many folds can't reach the middle of a round plate.
+            let reach = (k * distance / folds.max(0.1)).powi(2);
+            let (calm, calm_slope) = (
+                reach / (1.0 + reach),
+                2.0 * reach / distance / (1.0 + reach).powi(2),
+            );
+            height += strength * cos_out * calm * cos_around;
+            outward += strength * cos_around * (cos_out * calm_slope - k * sin_out * calm);
+            around -= strength * folds * sin_around * cos_out * calm / distance;
+        }
+        let (out_x, out_y) = (x / distance, y / distance);
+        downhill(
+            height,
+            (
+                outward * out_x - around * out_y,
+                outward * out_y + around * out_x,
+            ),
+        )
+    }
+
+    /// A point on the curve drawn by four swinging pendulums, from -1 to 1 on each axis.
+    pub fn pendulums(&self, along: f32) -> (f32, f32) {
+        let swing = |wave: usize, beats: f32| {
+            (along * beats + self.turns[wave] * TAU / PLATE_SLOWDOWN).sin()
+        };
+        (
+            0.7 * swing(4, 1.0) + 0.3 * swing(7, 3.0),
+            0.7 * swing(9, 2.0) + 0.3 * swing(12, 1.0),
+        )
     }
 
     // Even numbers of half waves keep the figure symmetrical.
@@ -128,28 +178,11 @@ impl Morph {
         }
         (height, slope)
     }
+}
 
-    /// Petals around the centre: few for low pitches, many for high ones.
-    pub fn petals(&self, nx: f32, ny: f32, space: Space) -> (f32, f32) {
-        const STEP: f32 = 0.004;
-        let height = |nx: f32, ny: f32| {
-            let (angle, distance) = (ny.atan2(nx), nx.hypot(ny));
-            let lobes: f32 = self
-                .strengths
-                .iter()
-                .enumerate()
-                .map(|(wave, strength)| {
-                    let petals = (2 + wave / 3) as f32;
-                    strength * (petals * angle + self.drift(wave) * TAU).cos()
-                })
-                .sum();
-            (PI * nx).cos() * (PI * ny).cos() * (1.0 + 0.45 * lobes * distance / (distance + 0.2))
-        };
-        let across = (height(nx + STEP, ny) - height(nx - STEP, ny)) / (2.0 * STEP);
-        let down = (height(nx, ny + STEP) - height(nx, ny - STEP)) / (2.0 * STEP);
-        let size = space.width.max(space.height);
-        (down * space.width / size, -across * space.height / size)
-    }
+fn downhill(height: f32, slope: (f32, f32)) -> (f32, f32) {
+    let steepness = slope.0 * slope.0 + slope.1 * slope.1 + 2e-4;
+    (-height * slope.0 / steepness, -height * slope.1 / steepness)
 }
 
 fn wavelength(wave: usize, longest: f32, shortest: f32) -> f32 {
