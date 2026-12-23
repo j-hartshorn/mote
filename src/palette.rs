@@ -2,6 +2,10 @@ use clap::ValueEnum;
 use ratatui::style::Color;
 
 const STOPS: usize = 8;
+const PALETTE_COUNT: usize = 15;
+pub const GLOW_LUT_LEN: usize = 21;
+pub const TONE_LUT_LEN: usize = 33;
+const LUT_LEN: usize = TONE_LUT_LEN * GLOW_LUT_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Palette {
@@ -22,8 +26,111 @@ pub enum Palette {
     Vapour,
 }
 
+const ALL_PALETTES: [Palette; PALETTE_COUNT] = [
+    Palette::Aurora,
+    Palette::Ocean,
+    Palette::Dusk,
+    Palette::Ember,
+    Palette::Forest,
+    Palette::Sakura,
+    Palette::Sand,
+    Palette::Moon,
+    Palette::Garnet,
+    Palette::Nebula,
+    Palette::Patina,
+    Palette::Rainbow,
+    Palette::Peacock,
+    Palette::Reef,
+    Palette::Vapour,
+];
+
+const fn round_nonneg_u8(x: f32) -> u8 {
+    let floor = x as u32;
+    if x - (floor as f32) >= 0.5 {
+        (floor + 1) as u8
+    } else {
+        floor as u8
+    }
+}
+
+const fn compute_rgb(stops: [[u8; 3]; STOPS], tone: f32, glow: f32) -> [u8; 3] {
+    let clamped_tone = if tone < 0.0 {
+        0.0
+    } else if tone > 1.0 {
+        1.0
+    } else {
+        tone
+    };
+    let clamped_glow = if glow < 0.0 {
+        0.0
+    } else if glow > 1.0 {
+        1.0
+    } else {
+        glow
+    };
+    let position = clamped_tone * (STOPS - 1) as f32;
+    let raw_index = position as usize;
+    let index = if raw_index > STOPS - 2 {
+        STOPS - 2
+    } else {
+        raw_index
+    };
+    let mix = position - index as f32;
+    let brightness = 0.15 + 0.85 * clamped_glow;
+    let mut rgb = [0u8; 3];
+    let mut i = 0;
+    while i < 3 {
+        let from = stops[index][i] as f32;
+        let to = stops[index + 1][i] as f32;
+        rgb[i] = round_nonneg_u8((from + (to - from) * mix) * brightness);
+        i += 1;
+    }
+    rgb
+}
+
+const fn build_all_rgb_luts() -> [[[u8; 3]; LUT_LEN]; PALETTE_COUNT] {
+    let mut all = [[[0u8; 3]; LUT_LEN]; PALETTE_COUNT];
+    let mut p = 0;
+    while p < PALETTE_COUNT {
+        let palette = ALL_PALETTES[p];
+        assert!(palette as usize == p);
+        let stops = palette.stops();
+        let mut t = 0;
+        while t < TONE_LUT_LEN {
+            let tone = t as f32 / (TONE_LUT_LEN - 1) as f32;
+            let mut g = 0;
+            while g < GLOW_LUT_LEN {
+                let glow = g as f32 / (GLOW_LUT_LEN - 1) as f32;
+                all[p][t * GLOW_LUT_LEN + g] = compute_rgb(stops, tone, glow);
+                g += 1;
+            }
+            t += 1;
+        }
+        p += 1;
+    }
+    all
+}
+
+const fn build_all_colour_luts() -> [[Color; LUT_LEN]; PALETTE_COUNT] {
+    let mut all = [[Color::Rgb(0, 0, 0); LUT_LEN]; PALETTE_COUNT];
+    let mut p = 0;
+    while p < PALETTE_COUNT {
+        let mut i = 0;
+        while i < LUT_LEN {
+            let [r, g, b] = RGB_LUTS[p][i];
+            all[p][i] = Color::Rgb(r, g, b);
+            i += 1;
+        }
+        p += 1;
+    }
+    all
+}
+
+static RGB_LUTS: [[[u8; 3]; LUT_LEN]; PALETTE_COUNT] = build_all_rgb_luts();
+static COLOUR_LUTS: [[Color; LUT_LEN]; PALETTE_COUNT] = build_all_colour_luts();
+
 impl Palette {
-    fn stops(self) -> [[u8; 3]; STOPS] {
+    const fn stops(self) -> [[u8; 3]; STOPS] {
         match self {
             Self::Aurora => [
                 [125, 85, 175],
@@ -184,6 +291,18 @@ impl Palette {
             .map(|[red, green, blue]| Color::Rgb(red, green, blue))
     }
 
+    /// Precomputed quantized RGB lookup table indexed by `tone_idx * GLOW_LUT_LEN + glow_idx`.
+    #[inline]
+    pub fn rgb_lut(self) -> &'static [[u8; 3]; TONE_LUT_LEN * GLOW_LUT_LEN] {
+        &RGB_LUTS[self as usize]
+    }
+
+    /// Precomputed quantized `Color` lookup table indexed by `tone_idx * GLOW_LUT_LEN + glow_idx`.
+    #[inline]
+    pub fn colour_lut(self) -> &'static [Color; TONE_LUT_LEN * GLOW_LUT_LEN] {
+        &COLOUR_LUTS[self as usize]
+    }
+
     /// `tone` picks a point along the gradient, `glow` fades it towards black. Both are 0 to 1.
     pub fn colour(self, tone: f32, glow: f32) -> Color {
         let stops = self.stops();
@@ -222,6 +341,35 @@ mod tests {
                 0.2126 * f32::from(red) + 0.7152 * f32::from(green) + 0.0722 * f32::from(blue)
             });
             assert!(luminance.is_sorted(), "{palette:?}: {luminance:?}");
+        }
+    }
+
+    #[test]
+    fn precomputed_luts_match_colour_bit_for_bit() {
+        let variants = Palette::value_variants();
+        assert_eq!(variants.len(), PALETTE_COUNT);
+        for (idx, &palette) in variants.iter().enumerate() {
+            assert_eq!(palette as usize, idx);
+            let rgb_lut = palette.rgb_lut();
+            let colour_lut = palette.colour_lut();
+            for tone_idx in 0..TONE_LUT_LEN {
+                let tone = tone_idx as f32 / (TONE_LUT_LEN - 1) as f32;
+                for glow_idx in 0..GLOW_LUT_LEN {
+                    let glow = glow_idx as f32 / (GLOW_LUT_LEN - 1) as f32;
+                    let expected = palette.colour(tone, glow);
+                    let lut_idx = tone_idx * GLOW_LUT_LEN + glow_idx;
+                    assert_eq!(
+                        colour_lut[lut_idx], expected,
+                        "{palette:?} tone={tone_idx} glow={glow_idx}"
+                    );
+                    let [r, g, b] = rgb_lut[lut_idx];
+                    assert_eq!(
+                        Color::Rgb(r, g, b),
+                        expected,
+                        "{palette:?} rgb tone={tone_idx} glow={glow_idx}"
+                    );
+                }
+            }
         }
     }
 }
