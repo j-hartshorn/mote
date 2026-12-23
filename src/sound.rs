@@ -32,7 +32,6 @@ impl Levels {
         self.0.iter().map(|level| level * level).sum::<f32>().sqrt()
     }
 
-    #[cfg(test)]
     pub fn scaled(self, by: f32) -> Self {
         Self(self.0.map(|level| level * by))
     }

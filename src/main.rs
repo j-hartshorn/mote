@@ -1,15 +1,3 @@
-mod black_hole;
-mod canvas;
-mod field;
-mod history;
-mod incense;
-mod menu;
-mod morph;
-mod palette;
-mod pattern;
-mod sound;
-mod swell;
-
 use std::{
     io::stdout,
     time::{Duration, Instant},
@@ -28,30 +16,24 @@ use ratatui::{
         terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate, supports_keyboard_enhancement},
     },
     layout::{Rect, Size},
-    style::{Color, Style},
-    text::Text,
 };
 
-use crate::{
-    canvas::Canvas, field::Field, menu::Menu, menu::index_of, palette::Palette, pattern::Pattern,
+use mote::{
+    COVERAGES, HELP, SPEEDS,
+    canvas::Canvas,
+    draw_notice,
+    field::Field,
+    menu::{Menu, index_of},
+    name,
+    palette::Palette,
+    pattern::Pattern,
     sound::Listener,
 };
 
-const SPEEDS: [f32; 7] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0];
-const COVERAGES: [f32; 5] = [0.003, 0.006, 0.012, 0.02, 0.035];
 const NOTICE_SECS: Duration = Duration::from_secs(3);
 const HOLD_SECS: Duration = Duration::from_secs(1);
 const DEVICE_CHECK_SECS: Duration = Duration::from_secs(2);
 const LONGEST_STEP_SECS: f32 = 0.1;
-const HELP: &str = "\
-p   pattern, hold for menu
-c   colours, hold for menu
-↑↓  speed
-←→  density
-s   sound
-spc pause
-?   help
-q   quit";
 
 /// Calm particles for a spare terminal pane. Press ? while it runs for the keys.
 #[derive(Parser)]
@@ -338,12 +320,7 @@ impl App {
         self.notice
             .take_if(|(_, shown)| shown.elapsed() > NOTICE_SECS);
         if let Some((text, _)) = &self.notice {
-            let text = Text::styled(text.as_str(), Style::new().fg(Color::DarkGray));
-            let height = (text.height() as u16).min(area.height);
-            let width = (text.width() as u16).min(area.width);
-            let corner = Rect::new(area.x, area.bottom() - height, width, height);
-            frame.render_widget(ratatui::widgets::Clear, corner);
-            frame.render_widget(text, corner);
+            draw_notice(text, frame);
         }
         if let Some(menu) = self.menu {
             menu.draw(self.pattern, self.palette, frame);
@@ -363,12 +340,6 @@ fn cycle<T: ValueEnum + PartialEq>(current: T, step: isize) -> T {
     let all = T::value_variants();
     let index = index_of(current) as isize;
     all[(index + step).rem_euclid(all.len() as isize) as usize].clone()
-}
-
-fn name(value: impl ValueEnum) -> String {
-    value
-        .to_possible_value()
-        .map_or_else(String::new, |value| value.get_name().to_owned())
 }
 
 fn main() -> Result<()> {
