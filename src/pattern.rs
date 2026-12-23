@@ -69,14 +69,14 @@ impl Pattern {
             Self::Borealis => 1.0,
             Self::Breathe => 0.8,
             Self::Lanterns => 0.7,
-            Self::Waterfall => 0.3,
+            Self::Waterfall => 0.6,
             Self::Halo => 0.4,
             Self::Ridges => 0.3,
             Self::Reeds => 0.8,
             Self::Eddies => 1.2,
             Self::River => 1.0,
             Self::Chladni => 0.5,
-            Self::BlackHole => 0.4,
+            Self::BlackHole => 0.7,
             Self::Mandala => 0.5,
             Self::Harmonograph => 0.6,
         }
@@ -220,11 +220,8 @@ impl Pattern {
             }
             Self::Chladni => sand_drift(morph.to_still_line(x, y, space)),
             Self::Mandala => sand_drift(morph.to_still_rosette(x, y, space)),
-            Self::BlackHole => {
-                let (place, _) = black_hole::appearance(particle, space, history);
-                glide(particle, place)
-            }
-            Self::Harmonograph => glide(particle, on_curve(particle, space, morph)),
+            Self::BlackHole => glide(particle, space, |space| black_hole::place(particle, space)),
+            Self::Harmonograph => glide(particle, space, |space| on_curve(particle, space, morph)),
         }
     }
 
@@ -251,8 +248,8 @@ impl Pattern {
             }
             Self::Ripples => ripples(x, y, space),
             Self::BlackHole => {
-                let (place, light) = black_hole::appearance(particle, space, history);
-                light * arrival(particle, place)
+                black_hole::light(particle, space, history)
+                    * arrival(particle, black_hole::place(particle, space))
             }
             Self::Harmonograph => arrival(particle, on_curve(particle, space, morph)),
             Self::Helix => 0.6 + 0.4 * helix_angle(particle, time).cos(),
@@ -317,12 +314,22 @@ fn sand_drift((dx, dy): (f32, f32)) -> (f32, f32) {
     (dx * pace, dy * pace)
 }
 
-/// Heads for a moving place, for patterns that say where a particle belongs.
-fn glide(particle: &Particle, place: (f32, f32)) -> (f32, f32) {
+/// Follows a moving place, for patterns that say where a particle belongs.
+fn glide(particle: &Particle, space: Space, place: impl Fn(Space) -> (f32, f32)) -> (f32, f32) {
     const TOP_SPEED: f32 = 35.0;
-    let (dx, dy) = (place.0 - particle.x, place.1 - particle.y);
-    let pace = 4.0_f32.min(TOP_SPEED / dx.hypot(dy).max(0.01));
-    (dx * pace, dy * pace)
+    const LOOK_AHEAD_SECS: f32 = 0.03;
+    let now = place(space);
+    let soon = place(Space {
+        time: space.time + LOOK_AHEAD_SECS,
+        ..space
+    });
+    let keep_up = |now: f32, soon: f32, at: f32| (soon - now) / LOOK_AHEAD_SECS + (now - at) * 4.0;
+    let (vx, vy) = (
+        keep_up(now.0, soon.0, particle.x),
+        keep_up(now.1, soon.1, particle.y),
+    );
+    let pace = (TOP_SPEED / vx.hypot(vy).max(0.01)).min(1.0);
+    (vx * pace, vy * pace)
 }
 
 /// Keeps particles dark until they're nearly where they belong.
@@ -411,6 +418,12 @@ fn current(x: f32, y: f32, space: Space, wavelength: f32) -> (f32, f32) {
 mod tests {
     use super::*;
     use crate::{canvas::Canvas, field::Field};
+    use crate::{palette::Palette, sound::Sound};
+    use ratatui::{
+        buffer::{Buffer, Cell},
+        layout::Rect,
+        style::Color,
+    };
 
     fn settled(pattern: Pattern, seconds: f32) -> (Vec<Particle>, Space, Memory) {
         const DT: f32 = 1.0 / 30.0;
@@ -504,6 +517,51 @@ mod tests {
                 let glow = pattern.shimmer(particle, space, &memory);
                 assert!((0.0..=1.0).contains(&glow), "{pattern:?}: {glow}");
             }
+        }
+    }
+
+    /// How much cells jerk between brighter and darker from one frame to the next, out of 255.
+    fn flicker(pattern: Pattern) -> f32 {
+        const DT: f32 = 1.0 / 30.0;
+        fastrand::seed(7);
+        let area = Rect::new(0, 0, 50, 60);
+        let mut canvas = Canvas::default();
+        canvas.resize(area.width, area.height);
+        let (width, height) = canvas.size();
+        let mut field = Field::default();
+        field.resize(width, height);
+        let mut frames: Vec<Vec<f32>> = Vec::new();
+        for frame in 0..500 {
+            let sound = Sound::idle(frame as f32 * DT * 6.0);
+            field.step(pattern, 0.012, DT, Some(sound), &mut canvas);
+            canvas.settle(DT, pattern.trail_secs());
+            if frame >= 440 {
+                let mut buffer = Buffer::empty(area);
+                canvas.draw(Palette::Moon, area, &mut buffer);
+                let brightness = |cell: &Cell| match cell.fg {
+                    Color::Rgb(_, green, _) => f32::from(green),
+                    _ => 0.0,
+                };
+                frames.push(buffer.content.iter().map(brightness).collect());
+            }
+        }
+        let (mut jerk, mut lit) = (0.0, 0.0);
+        for window in frames.windows(3) {
+            for ((before, now), after) in window[0].iter().zip(&window[1]).zip(&window[2]) {
+                if *now > 0.0 {
+                    jerk += (before - 2.0 * now + after).abs();
+                    lit += 1.0;
+                }
+            }
+        }
+        jerk / lit
+    }
+
+    #[test]
+    fn loud_music_does_not_make_dense_patterns_flicker() {
+        for pattern in Pattern::value_variants() {
+            let flicker = flicker(*pattern);
+            assert!(flicker < 7.5, "{pattern:?}: {flicker}");
         }
     }
 }

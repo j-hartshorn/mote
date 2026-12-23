@@ -1,4 +1,4 @@
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::FRAC_PI_2;
 
 use crate::{
     field::{Particle, Space},
@@ -8,68 +8,95 @@ use crate::{
 // Distances from the hole are in event horizon radii.
 const INNER_EDGE: f32 = 3.0;
 const OUTER_EDGE: f32 = 8.5;
-const PHOTON_RING: f32 = 2.6;
+const SHADOW: f32 = 2.598;
 const ARCH_HEIGHT: f32 = 6.2;
-const LOOPED_UNDERNEATH: f32 = 0.2;
+const LOOPED: f32 = 0.27;
 const STARS: f32 = 0.06;
 const INNER_SPEED: f32 = 10.0;
 const SOUND_FALL_SPEED: f32 = 0.9;
 
-/// Where a particle of the accretion disk appears once its light has bent around the hole, and
-/// how brightly it glows. Sound falls in from the rim, brightening the disk as it goes.
-pub fn appearance(particle: &Particle, space: Space, history: &History) -> ((f32, f32), f32) {
-    let Space {
-        width,
-        height,
-        time,
-    } = space;
-    let scatter = (particle.depth * 7.0).fract();
-    let roll = lean(space) + 0.1 * (time * 0.037).sin();
-    let horizon = horizon(space);
-    if scatter > 1.0 - STARS {
-        let from_centre = (particle.x - width / 2.0).hypot(particle.y - height / 2.0);
-        let hidden = from_centre < PHOTON_RING * horizon;
-        let light = if hidden {
+/// Where a particle appears once its light has bent around the hole.
+pub fn place(particle: &Particle, space: Space) -> (f32, f32) {
+    if is_star(particle) {
+        return (particle.x, particle.y);
+    }
+    let radius = radius(particle);
+    let (sin_view, cos_view) = view(space).sin_cos();
+    let (sin, cos) = orbit(particle, space);
+
+    let (across, up) = (cos, sin * cos_view);
+    let length = across.hypot(up).max(1e-3);
+    let towards_viewer = -sin * sin_view;
+    let distance = if scatter(particle) < LOOPED {
+        -looped_distance(radius, towards_viewer)
+    } else {
+        bent_distance(radius, towards_viewer)
+    } * horizon(space)
+        / length;
+
+    let (roll_sin, roll_cos) = (lean(space) + 0.1 * (space.time * 0.037).sin()).sin_cos();
+    let (x, y) = (across * distance, -up * distance);
+    (
+        space.width / 2.0 + x * roll_cos - y * roll_sin,
+        space.height / 2.0 + x * roll_sin + y * roll_cos,
+    )
+}
+
+/// How brightly a particle glows. Sound falls in from the rim, brightening the disk as it goes.
+pub fn light(particle: &Particle, space: Space, history: &History) -> f32 {
+    if is_star(particle) {
+        let from_centre = (particle.x - space.width / 2.0).hypot(particle.y - space.height / 2.0);
+        let hidden = from_centre < SHADOW * horizon(space);
+        return if hidden {
             0.0
         } else {
             0.1 + 0.2 * particle.depth
         };
-        return ((particle.x, particle.y), light);
     }
-
-    let radius = OUTER_EDGE + (INNER_EDGE - OUTER_EDGE) * particle.depth;
-    let turn = INNER_SPEED / (INNER_EDGE * horizon) * (INNER_EDGE / radius).powf(1.5);
-    let (sin_view, cos_view) = (FRAC_PI_2 - 0.17 + 0.05 * (time * 0.05).sin()).sin_cos();
-
-    // Particles race through the arches, which would leave them faint, so slow them down there.
-    let (sin, cos) = (particle.phase + turn * time).sin_cos();
-    let (sin, cos) = (sin / cos_view.sqrt(), cos);
-    let (sin, cos) = (sin / sin.hypot(cos), cos / sin.hypot(cos));
-
-    let (across, up) = (cos, sin * cos_view);
-    let length = across.hypot(up).max(1e-3);
-    let distance = if scatter < LOOPED_UNDERNEATH {
-        -(PHOTON_RING + 0.12 * (radius - INNER_EDGE))
-    } else {
-        bent_distance(radius, -sin * sin_view)
-    } * horizon
-        / length;
-
-    let (roll_sin, roll_cos) = roll.sin_cos();
-    let (x, y) = (across * distance, -up * distance);
-    let position = (
-        width / 2.0 + x * roll_cos - y * roll_sin,
-        height / 2.0 + x * roll_sin + y * roll_cos,
-    );
-
+    let radius = radius(particle);
+    let (_, cos) = orbit(particle, space);
     let orbital_speed = (0.5 / radius).sqrt();
-    let approaching = 1.0 / (1.0 + orbital_speed * sin_view * cos);
-    let heat = 1.4 * (INNER_EDGE / radius).powf(0.7) * approaching;
-    let heard = history.level(
-        (OUTER_EDGE - radius) / SOUND_FALL_SPEED,
-        particle.phase / TAU,
-    );
-    (position, (heat * (0.45 + 0.55 * heard)).min(1.0))
+    let approaching = 1.0 / (1.0 + orbital_speed * view(space).sin() * cos);
+    let heat = 1.3 * (INNER_EDGE / radius).powf(0.7) * approaching;
+
+    // Neighbours hear the same pitch, and a blend of moments, so the disk swells as one.
+    let pitch = 0.5 + 0.5 * cos;
+    let age = (OUTER_EDGE - radius) / SOUND_FALL_SPEED;
+    let heard = [0.0, 0.3, 0.6, 0.9]
+        .map(|delay| history.level(age + delay, pitch))
+        .iter()
+        .sum::<f32>()
+        / 4.0;
+    (heat * (0.65 + 0.35 * heard)).min(1.0)
+}
+
+// Depth also decides the radius, so its finer digits stand in for a second random number.
+fn scatter(particle: &Particle) -> f32 {
+    (particle.depth * 61.0).fract()
+}
+
+fn is_star(particle: &Particle) -> bool {
+    scatter(particle) > 1.0 - STARS
+}
+
+fn radius(particle: &Particle) -> f32 {
+    OUTER_EDGE + (INNER_EDGE - OUTER_EDGE) * particle.depth
+}
+
+/// The angle between the viewer and the disk's axis: nearly edge on, rocking slightly.
+fn view(space: Space) -> f32 {
+    FRAC_PI_2 - 0.17 + 0.04 * (space.time * 0.05).sin()
+}
+
+/// Sine and cosine of a particle's angle around the disk.
+fn orbit(particle: &Particle, space: Space) -> (f32, f32) {
+    let radius = radius(particle);
+    let turn = INNER_SPEED / (INNER_EDGE * horizon(space)) * (INNER_EDGE / radius).powf(1.5);
+    let (sin, cos) = (particle.phase + turn * space.time).sin_cos();
+    // Particles race through the arches, which would leave them faint, so slow them down there.
+    let sin = sin / view(space).cos().sqrt();
+    let length = sin.hypot(cos);
+    (sin / length, cos / length)
 }
 
 // Leaning over in a tall canvas leaves room for a bigger hole.
@@ -96,6 +123,15 @@ fn bent_distance(radius: f32, towards_viewer: f32) -> f32 {
             .sqrt()
 }
 
+/// The same for light that leaves the other way and loops around the hole. Each extra bit of
+/// turn brings it closer to the edge of the shadow by a constant factor, fitted to traced rays.
+fn looped_distance(radius: f32, towards_viewer: f32) -> f32 {
+    let turned_past = FRAC_PI_2 - towards_viewer.clamp(-1.0, 1.0).acos();
+    let size = 0.408 * (1.0 - 1.965 / radius);
+    let closing = 0.97 + 0.42 * (1.0 - INNER_EDGE / radius);
+    SHADOW + size * (-closing * turned_past).exp()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,12 +139,33 @@ mod tests {
     #[test]
     fn light_from_behind_the_hole_arches_over_its_shadow() {
         for radius in [INNER_EDGE, 5.0, OUTER_EDGE] {
-            assert!(bent_distance(radius, -0.99) > PHOTON_RING);
+            assert!(bent_distance(radius, -0.99) > SHADOW);
         }
     }
 
     #[test]
     fn light_from_beside_the_hole_barely_bends_far_away() {
         assert!((bent_distance(1000.0, 0.0) / 1000.0 - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn looped_light_matches_traced_rays() {
+        let traced = [
+            (3.0, 10.0, 2.632),
+            (3.0, 90.0, 2.739),
+            (3.0, 170.0, 3.153),
+            (5.0, 90.0, 2.833),
+            (5.0, 170.0, 3.716),
+            (8.5, 10.0, 2.665),
+            (8.5, 90.0, 2.912),
+            (8.5, 170.0, 4.425),
+        ];
+        for (radius, degrees, distance) in traced {
+            let fitted = looped_distance(radius, f32::to_radians(degrees).cos());
+            assert!(
+                (fitted - distance).abs() < 0.1,
+                "{radius} {degrees}: {fitted}"
+            );
+        }
     }
 }

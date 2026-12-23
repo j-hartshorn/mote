@@ -16,6 +16,7 @@ const TONE_STEPS: f32 = 32.0;
 #[derive(Clone, Copy, Default)]
 struct Dot {
     target: f32,
+    target_tone: f32,
     glow: f32,
     tone: f32,
 }
@@ -46,7 +47,7 @@ impl Canvas {
         let dot = &mut self.dots[y as usize * self.width + x as usize];
         if glow > dot.target {
             dot.target = glow;
-            dot.tone = tone;
+            dot.target_tone = tone;
         }
     }
 
@@ -55,6 +56,11 @@ impl Canvas {
         let attack = 1.0 - (-dt / ATTACK_SECS).exp();
         let release = (-dt / trail_secs).exp();
         for dot in &mut self.dots {
+            if dot.glow < VISIBLE {
+                dot.tone = dot.target_tone;
+            } else if dot.target > 0.0 {
+                dot.tone += (dot.target_tone - dot.tone) * attack;
+            }
             if dot.target > dot.glow {
                 dot.glow += (dot.target - dot.glow) * attack;
             } else {
@@ -84,22 +90,23 @@ impl Canvas {
         const BITS: [[u8; DOTS_X]; DOTS_Y] =
             [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
         let mut mask = 0;
-        let mut brightest = Dot::default();
+        let (mut glow, mut squares, mut tone) = (0.0, 0.0, 0.0);
         for (dy, bits) in BITS.iter().enumerate() {
             for (dx, bit) in bits.iter().enumerate() {
                 let index = (row * DOTS_Y + dy) * self.width + column * DOTS_X + dx;
                 let dot = *self.dots.get(index)?;
                 if dot.glow > VISIBLE {
                     mask |= bit;
-                }
-                if dot.glow > brightest.glow {
-                    brightest = dot;
+                    glow += dot.glow;
+                    squares += dot.glow * dot.glow;
+                    tone += dot.glow * dot.tone;
                 }
             }
         }
         (mask != 0).then(|| {
             let symbol = char::from_u32(0x2800 + u32::from(mask)).expect("braille block");
-            (symbol, brightest.glow, brightest.tone)
+            // Averages favour the brighter dots, without jumping as the brightest one changes.
+            (symbol, squares / glow, tone / glow)
         })
     }
 }
