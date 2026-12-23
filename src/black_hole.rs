@@ -1,4 +1,4 @@
-use std::f32::consts::FRAC_PI_2;
+use std::f32::consts::{E, FRAC_PI_2, PI};
 
 use crate::{
     field::{Particle, Space},
@@ -11,6 +11,9 @@ const OUTER_EDGE: f32 = 8.5;
 const SHADOW: f32 = 2.598;
 const ARCH_HEIGHT: f32 = 6.2;
 const LOOPED: f32 = 0.27;
+const FALLING: f32 = 0.14;
+const FALL_SECS: f32 = 9.0;
+const FALL_DEPTH: f32 = 1.4;
 const STARS: f32 = 0.06;
 const INNER_SPEED: f32 = 10.0;
 const SOUND_FALL_SPEED: f32 = 0.9;
@@ -20,7 +23,7 @@ pub fn place(particle: &Particle, space: Space) -> (f32, f32) {
     if is_star(particle) {
         return (particle.x, particle.y);
     }
-    let radius = radius(particle);
+    let radius = radius(particle, space);
     let (sin_view, cos_view) = view(space).sin_cos();
     let (sin, cos) = orbit(particle, space);
 
@@ -53,7 +56,10 @@ pub fn light(particle: &Particle, space: Space, history: &History) -> f32 {
             0.1 + 0.2 * particle.depth
         };
     }
-    let radius = radius(particle);
+    if let Some(fallen) = fallen(particle, space) {
+        return 0.45 * (fallen * PI).sin();
+    }
+    let radius = radius(particle, space);
     let (_, cos) = orbit(particle, space);
     let orbital_speed = (0.5 / radius).sqrt();
     let approaching = 1.0 / (1.0 + orbital_speed * view(space).sin() * cos);
@@ -79,8 +85,19 @@ fn is_star(particle: &Particle) -> bool {
     scatter(particle) > 1.0 - STARS
 }
 
-fn radius(particle: &Particle) -> f32 {
-    OUTER_EDGE + (INNER_EDGE - OUTER_EDGE) * particle.depth
+/// How far a particle has fallen from the inner edge towards the hole, from 0 to 1. Gas can't
+/// hold an orbit inside the disk, so what strays there spirals in.
+fn fallen(particle: &Particle, space: Space) -> Option<f32> {
+    (LOOPED..LOOPED + FALLING)
+        .contains(&scatter(particle))
+        .then(|| (particle.depth + space.time / FALL_SECS).fract())
+}
+
+fn radius(particle: &Particle, space: Space) -> f32 {
+    fallen(particle, space).map_or(
+        OUTER_EDGE + (INNER_EDGE - OUTER_EDGE) * particle.depth,
+        |fallen| INNER_EDGE - FALL_DEPTH * fallen * fallen,
+    )
 }
 
 /// The angle between the viewer and the disk's axis: nearly edge on, rocking slightly.
@@ -90,9 +107,11 @@ fn view(space: Space) -> f32 {
 
 /// Sine and cosine of a particle's angle around the disk.
 fn orbit(particle: &Particle, space: Space) -> (f32, f32) {
-    let radius = radius(particle);
-    let turn = INNER_SPEED / (INNER_EDGE * horizon(space)) * (INNER_EDGE / radius).powf(1.5);
-    let (sin, cos) = (particle.phase + turn * space.time).sin_cos();
+    let fallen = fallen(particle, space);
+    let orbit_radius = fallen.map_or_else(|| radius(particle, space), |_| INNER_EDGE);
+    let turn = INNER_SPEED / (INNER_EDGE * horizon(space)) * (INNER_EDGE / orbit_radius).powf(1.5);
+    let spiral = fallen.map_or(0.0, |fallen| 1.5 * fallen * fallen);
+    let (sin, cos) = (particle.phase + turn * space.time + spiral).sin_cos();
     // Particles race through the arches, which would leave them faint, so slow them down there.
     let sin = sin / view(space).cos().sqrt();
     let length = sin.hypot(cos);
@@ -112,13 +131,16 @@ fn horizon(space: Space) -> f32 {
     (space.width / 2.0 / half_width).min(space.height / 2.0 / half_height)
 }
 
-/// Beloborodov's approximation for light leaving a point near a black hole: how far from the
-/// centre of the hole it appears to a distant viewer.
+/// Poutanen's approximation for light leaving a point near a black hole: how far from the centre
+/// of the hole it appears to a distant viewer.
 fn bent_distance(radius: f32, towards_viewer: f32) -> f32 {
-    let stretch = 1.0 - 1.0 / radius;
-    let cos_leaving = 1.0 - (1.0 - towards_viewer) * stretch;
+    let pull = 1.0 / radius;
+    let turned = (1.0 - towards_viewer).min(1.999);
+    let correction = 1.0 + (pull * turned).powi(2) / 112.0
+        - E / 100.0 * pull * turned * ((1.0 - turned / 2.0).ln() + turned / 2.0);
+    let cos_leaving = 1.0 - (1.0 - pull) * turned * correction;
     radius
-        * ((1.0 - cos_leaving * cos_leaving) / stretch)
+        * ((1.0 - cos_leaving * cos_leaving) / (1.0 - pull))
             .max(0.0)
             .sqrt()
 }
@@ -137,15 +159,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn light_from_behind_the_hole_arches_over_its_shadow() {
-        for radius in [INNER_EDGE, 5.0, OUTER_EDGE] {
-            assert!(bent_distance(radius, -0.99) > SHADOW);
+    fn bent_light_matches_traced_rays() {
+        let traced = [
+            (1.6, 90.0, 2.044),
+            (1.6, 170.0, 2.579),
+            (3.0, 10.0, 0.518),
+            (3.0, 90.0, 3.461),
+            (3.0, 170.0, 3.327),
+            (8.5, 90.0, 8.986),
+            (8.5, 170.0, 5.457),
+        ];
+        for (radius, degrees, distance) in traced {
+            let bent = bent_distance(radius, f32::to_radians(degrees).cos());
+            assert!((bent - distance).abs() < 0.04, "{radius} {degrees}: {bent}");
         }
-    }
-
-    #[test]
-    fn light_from_beside_the_hole_barely_bends_far_away() {
-        assert!((bent_distance(1000.0, 0.0) / 1000.0 - 1.0).abs() < 0.01);
     }
 
     #[test]
