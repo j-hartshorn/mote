@@ -20,12 +20,27 @@ const BANDS_PER_OCTAVE: f32 = 3.0;
 pub struct Levels([f32; BANDS]);
 
 impl Levels {
-    /// Spreads the bands across 0 to 1, lowest first, blending between neighbours.
-    pub fn at(&self, position: f32) -> f32 {
-        let position = position.clamp(0.0, 1.0) * (BANDS - 1) as f32;
+    /// Decodes a normalized pitch in `0..=1` into `(band_index, blend_mix)` once for reuse.
+    #[inline(always)]
+    pub fn band_mix(pitch: f32) -> (usize, f32) {
+        let position = pitch.clamp(0.0, 1.0) * (BANDS - 1) as f32;
         let band = (position as usize).min(BANDS - 2);
         let mix = position - band as f32;
-        self.0[band] + (self.0[band + 1] - self.0[band]) * mix
+        (band, mix)
+    }
+
+    /// Reads the blended level using a pre-decoded `(band, mix)` from [`Self::band_mix`].
+    #[inline(always)]
+    pub fn at_decoded(&self, band: usize, mix: f32) -> f32 {
+        let base = self.0[band];
+        base + (self.0[band + 1] - base) * mix
+    }
+
+    /// Spreads the bands across 0 to 1, lowest first, blending between neighbours.
+    #[inline(always)]
+    pub fn at(&self, position: f32) -> f32 {
+        let (band, mix) = Self::band_mix(position);
+        self.at_decoded(band, mix)
     }
 
     pub fn total(&self) -> f32 {

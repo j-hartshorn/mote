@@ -1,13 +1,16 @@
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use clap::ValueEnum;
 
 use crate::{
-    black_hole,
-    field::{Memory, Particle, Space},
+    black_hole::{self, BlackHoleFrame},
+    canvas::Canvas,
+    fast_math,
+    field::{Memory, Particle, Space, step_lit_x4, step_sound_drawn, step_sound_drawn_x4},
     history::History,
-    incense,
+    incense::{self, IncenseFrame},
     morph::Morph,
+    sound::Sound,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -304,6 +307,1344 @@ impl Pattern {
             | Self::River
             | Self::Chladni
             | Self::Mandala => 1.0,
+        }
+    }
+
+    /// Hoisted per-pattern particle step loop with fused `(velocity, shimmer)` evaluation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_particles(
+        self,
+        particles: &mut [Particle],
+        space: Space,
+        memory: &Memory,
+        dt: f32,
+        share: f32,
+        sound: Option<Sound>,
+        canvas: &mut Canvas,
+    ) {
+        if particles.is_empty() {
+            return;
+        }
+        let Space {
+            width,
+            height,
+            time,
+        } = space;
+        let inv_w = 1.0 / width;
+        let inv_h = 1.0 / height;
+        let Memory { history, morph, .. } = memory;
+
+        match self {
+            Self::Flow => {
+                let current = CurrentFrame::new(space, 90.0, 1.0);
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let (mut vx, mut vy) = current.eval_x4(
+                            [ps[0].x, ps[1].x, ps[2].x, ps[3].x],
+                            [ps[0].y, ps[1].y, ps[2].y, ps[3].y],
+                        );
+                        for i in 0..4 {
+                            let pace = 9.0 + 7.0 * ps[i].depth;
+                            vx[i] *= pace;
+                            vy[i] *= pace;
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let (vx, vy) = current.eval(p.x, p.y);
+                        let pace = 9.0 + 7.0 * p.depth;
+                        (vx * pace, vy * pace, 1.0)
+                    },
+                );
+            }
+            Self::Drift => {
+                let current = CurrentFrame::new(space, 140.0, 1.0);
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let (mut vx, mut vy) = current.eval_x4(
+                            [ps[0].x, ps[1].x, ps[2].x, ps[3].x],
+                            [ps[0].y, ps[1].y, ps[2].y, ps[3].y],
+                        );
+                        let (sp, cp) = fast_math::sin_cos_x4([
+                            ps[0].phase,
+                            ps[1].phase,
+                            ps[2].phase,
+                            ps[3].phase,
+                        ]);
+                        for i in 0..4 {
+                            let pace = 1.0 + 3.0 * ps[i].depth;
+                            vx[i] = vx[i] * pace + cp[i];
+                            vy[i] = vy[i] * pace + sp[i];
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let (vx, vy) = current.eval(p.x, p.y);
+                        let pace = 1.0 + 3.0 * p.depth;
+                        let (sp, cp) = fast_math::sin_cos(p.phase);
+                        (vx * pace + cp, vy * pace + sp, 1.0)
+                    },
+                );
+            }
+            Self::Orbit => {
+                let w_turn = width * 0.06;
+                let h_turn = height * 0.06;
+                let t_arm = time * 0.15;
+                step_lit_x4::<false, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        let mut angles = [0.0; 4];
+                        for i in 0..4 {
+                            let nx = ps[i].x * inv_w - 0.5;
+                            let ny = ps[i].y * inv_h - 0.5;
+                            let r = (nx * nx + ny * ny).sqrt();
+                            let inv_denom = 1.0 / (0.2 + r);
+                            vx[i] = -ny * w_turn * inv_denom;
+                            vy[i] = nx * h_turn * inv_denom;
+                            angles[i] = 2.0 * fast_math::atan2(ny, nx) + 11.0 * r - t_arm;
+                        }
+                        let (arms, _) = fast_math::sin_cos_x4(angles);
+                        let shimmer = [
+                            0.55 + 0.45 * arms[0],
+                            0.55 + 0.45 * arms[1],
+                            0.55 + 0.45 * arms[2],
+                            0.55 + 0.45 * arms[3],
+                        ];
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let nx = p.x * inv_w - 0.5;
+                        let ny = p.y * inv_h - 0.5;
+                        let r = (nx * nx + ny * ny).sqrt();
+                        let inv_denom = 1.0 / (0.2 + r);
+                        let vx = -ny * w_turn * inv_denom;
+                        let vy = nx * h_turn * inv_denom;
+                        let shimmer = if visible {
+                            let angle = 2.0 * fast_math::atan2(ny, nx) + 11.0 * r - t_arm;
+                            0.55 + 0.45 * fast_math::sin_cos(angle).0
+                        } else {
+                            0.0
+                        };
+                        (vx, vy, shimmer)
+                    },
+                );
+            }
+            Self::Waves => {
+                let rows = wave_rows(height);
+                let rows_over_h = rows * inv_h;
+                let row_h = height / rows;
+                let t1 = time * 0.5;
+                let t2 = -time * 0.3;
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut row = [0.0; 4];
+                        let mut a1 = [0.0; 4];
+                        let mut a2 = [0.0; 4];
+                        for i in 0..4 {
+                            let r = (ps[i].y * rows_over_h).floor();
+                            row[i] = r;
+                            a1[i] = ps[i].x * 0.045 + t1 + r;
+                            a2[i] = ps[i].x * 0.021 + t2 + r * 2.0;
+                        }
+                        let (s1, _) = fast_math::sin_cos_x4(a1);
+                        let (s2, _) = fast_math::sin_cos_x4(a2);
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        for i in 0..4 {
+                            let swell = s1[i] + 0.6 * s2[i];
+                            let target = (row[i] + 0.5) * row_h
+                                + swell * 5.0
+                                + (ps[i].depth - 0.5) * 8.0;
+                            vx[i] = 3.0 + 4.0 * ps[i].depth;
+                            vy[i] = ((target - ps[i].y) * 1.2).clamp(-6.0, 6.0);
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let row = (p.y * rows_over_h).floor();
+                        let swell = fast_math::sin_cos(p.x * 0.045 + t1 + row).0
+                            + 0.6 * fast_math::sin_cos(p.x * 0.021 + t2 + row * 2.0).0;
+                        let target = (row + 0.5) * row_h + swell * 5.0 + (p.depth - 0.5) * 8.0;
+                        (
+                            3.0 + 4.0 * p.depth,
+                            ((target - p.y) * 1.2).clamp(-6.0, 6.0),
+                            1.0,
+                        )
+                    },
+                );
+            }
+            Self::Rain => {
+                let t_rain = time * 0.2;
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let (vx, _) = fast_math::sin_cos_x4([
+                            t_rain + ps[0].phase,
+                            t_rain + ps[1].phase,
+                            t_rain + ps[2].phase,
+                            t_rain + ps[3].phase,
+                        ]);
+                        let vy = [
+                            9.0 + 20.0 * ps[0].depth,
+                            9.0 + 20.0 * ps[1].depth,
+                            9.0 + 20.0 * ps[2].depth,
+                            9.0 + 20.0 * ps[3].depth,
+                        ];
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        (
+                            fast_math::sin_cos(t_rain + p.phase).0,
+                            9.0 + 20.0 * p.depth,
+                            1.0,
+                        )
+                    },
+                );
+            }
+            Self::Fireflies => {
+                let current = CurrentFrame::new(space, 140.0, 2.0);
+                const THREE_FRAC_PI_2: f32 = 3.0 * FRAC_PI_2;
+                step_lit_x4::<false, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let (mut vx, mut vy) = current.eval_x4(
+                            [ps[0].x, ps[1].x, ps[2].x, ps[3].x],
+                            [ps[0].y, ps[1].y, ps[2].y, ps[3].y],
+                        );
+                        let mut headings = [0.0; 4];
+                        let mut pulse_args = [0.0; 4];
+                        for i in 0..4 {
+                            let sign = if ps[i].phase < FRAC_PI_2 || ps[i].phase > THREE_FRAC_PI_2 {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            headings[i] = ps[i].phase + time * (0.2 + 0.3 * ps[i].depth) * sign;
+                            pulse_args[i] = time * (0.5 + 0.6 * ps[i].depth) + ps[i].phase;
+                        }
+                        let (sh, ch) = fast_math::sin_cos_x4(headings);
+                        let (pulses, _) = fast_math::sin_cos_x4(pulse_args);
+                        let mut shimmer = [0.0; 4];
+                        for i in 0..4 {
+                            vx[i] += ch[i] * 3.0;
+                            vy[i] += sh[i] * 3.0;
+                            let pulse = pulses[i];
+                            shimmer[i] = if pulse > 0.0 { pulse * pulse } else { 0.0 };
+                        }
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let sign = if p.phase < FRAC_PI_2 || p.phase > THREE_FRAC_PI_2 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let heading = p.phase + time * (0.2 + 0.3 * p.depth) * sign;
+                        let (sh, ch) = fast_math::sin_cos(heading);
+                        let (vx, vy) = current.eval(p.x, p.y);
+                        let shimmer = if visible {
+                            let pulse = fast_math::sin_cos(time * (0.5 + 0.6 * p.depth) + p.phase).0;
+                            if pulse > 0.0 { pulse * pulse } else { 0.0 }
+                        } else {
+                            0.0
+                        };
+                        (vx + ch * 3.0, vy + sh * 3.0, shimmer)
+                    },
+                );
+            }
+            Self::Ripples => {
+                let current = CurrentFrame::new(space, 140.0, 0.6);
+                let ripples = RipplesFrame::new(space);
+                step_lit_x4::<false, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let xs = [ps[0].x, ps[1].x, ps[2].x, ps[3].x];
+                        let ys = [ps[0].y, ps[1].y, ps[2].y, ps[3].y];
+                        let (vx, vy) = current.eval_x4(xs, ys);
+                        let shimmer = [
+                            ripples.eval(xs[0], ys[0]),
+                            ripples.eval(xs[1], ys[1]),
+                            ripples.eval(xs[2], ys[2]),
+                            ripples.eval(xs[3], ys[3]),
+                        ];
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let (vx, vy) = current.eval(p.x, p.y);
+                        let shimmer = if visible { ripples.eval(p.x, p.y) } else { 0.0 };
+                        (vx, vy, shimmer)
+                    },
+                );
+            }
+            Self::Helix => {
+                let columns = helix_columns(width);
+                let cols_over_w = columns * inv_w;
+                let col_w = width / columns;
+                let radius = col_w * 0.32;
+                let t_helix = time * 0.3;
+                const Y_SCALE: f32 = TAU / 110.0;
+                step_lit_x4::<false, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut angles = [0.0; 4];
+                        for i in 0..4 {
+                            let strand = if ps[i].phase < PI { 0.0 } else { PI };
+                            angles[i] = ps[i].y * Y_SCALE + t_helix + strand;
+                        }
+                        let (sin_a, cos_a) = fast_math::sin_cos_x4(angles);
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        let mut shimmer = [0.0; 4];
+                        for i in 0..4 {
+                            let column = (ps[i].x * cols_over_w).floor();
+                            let target = (column + 0.5) * col_w
+                                + radius * sin_a[i]
+                                + (ps[i].depth - 0.5) * 6.0;
+                            vx[i] = ((target - ps[i].x) * 1.5).clamp(-14.0, 14.0);
+                            vy[i] = -1.0 - 2.0 * ps[i].depth;
+                            shimmer[i] = 0.6 + 0.4 * cos_a[i];
+                        }
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let column = (p.x * cols_over_w).floor();
+                        let strand = if p.phase < PI { 0.0 } else { PI };
+                        let (sin_a, cos_a) = fast_math::sin_cos(p.y * Y_SCALE + t_helix + strand);
+                        let target = (column + 0.5) * col_w + radius * sin_a + (p.depth - 0.5) * 6.0;
+                        let vx = ((target - p.x) * 1.5).clamp(-14.0, 14.0);
+                        let vy = -1.0 - 2.0 * p.depth;
+                        let shimmer = if visible { 0.6 + 0.4 * cos_a } else { 0.0 };
+                        (vx, vy, shimmer)
+                    },
+                );
+            }
+            Self::Borealis => {
+                let t_vel = time * 0.15;
+                let t_s1 = time * 0.12;
+                let t_s2 = -time * 0.2;
+                let t_ray = time * 0.25;
+                let inv_half_h = 2.0 * inv_h;
+                // sway in [-1.5, 1.5] => hem in [0.585*h, 0.855*h] => above in (0, 1) requires
+                // y in (0.085*h, 0.855*h).
+                let min_y = height * 0.0849;
+                let max_y = height * 0.8551;
+                step_lit_x4::<false, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let (vx, _) = fast_math::sin_cos_x4([
+                            t_vel + ps[0].phase,
+                            t_vel + ps[1].phase,
+                            t_vel + ps[2].phase,
+                            t_vel + ps[3].phase,
+                        ]);
+                        let vy = [
+                            -4.0 - 7.0 * ps[0].depth,
+                            -4.0 - 7.0 * ps[1].depth,
+                            -4.0 - 7.0 * ps[2].depth,
+                            -4.0 - 7.0 * ps[3].depth,
+                        ];
+                        let any_in_band = (ps[0].y > min_y && ps[0].y < max_y)
+                            || (ps[1].y > min_y && ps[1].y < max_y)
+                            || (ps[2].y > min_y && ps[2].y < max_y)
+                            || (ps[3].y > min_y && ps[3].y < max_y);
+                        if !any_in_band {
+                            return (vx, vy, [0.0; 4]);
+                        }
+                        let (s1, _) = fast_math::sin_cos_x4([
+                            ps[0].x * 0.035 + t_s1,
+                            ps[1].x * 0.035 + t_s1,
+                            ps[2].x * 0.035 + t_s1,
+                            ps[3].x * 0.035 + t_s1,
+                        ]);
+                        let (s2, _) = fast_math::sin_cos_x4([
+                            ps[0].x * 0.08 + t_s2,
+                            ps[1].x * 0.08 + t_s2,
+                            ps[2].x * 0.08 + t_s2,
+                            ps[3].x * 0.08 + t_s2,
+                        ]);
+                        let mut above = [0.0; 4];
+                        let mut ray_args = [0.0; 4];
+                        let mut any_lit = false;
+                        for i in 0..4 {
+                            let sway = s1[i] + 0.5 * s2[i];
+                            let hem = height * (0.72 + 0.09 * sway);
+                            let ab = (hem - ps[i].y) * inv_half_h;
+                            above[i] = ab;
+                            ray_args[i] = ps[i].x * 0.16 + sway * 2.0 + t_ray;
+                            if ab > 0.0 && ab < 1.0 {
+                                any_lit = true;
+                            }
+                        }
+                        if !any_lit {
+                            return (vx, vy, [0.0; 4]);
+                        }
+                        let (ray_sins, _) = fast_math::sin_cos_x4(ray_args);
+                        let mut shimmer = [0.0; 4];
+                        for i in 0..4 {
+                            let ab = above[i];
+                            if ab > 0.0 && ab < 1.0 {
+                                let rays = 0.6 + 0.4 * ray_sins[i];
+                                shimmer[i] = (ab * 12.0).min(1.0) * (1.0 - ab) * rays;
+                            }
+                        }
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let vx = fast_math::sin_cos(t_vel + p.phase).0;
+                        let vy = -4.0 - 7.0 * p.depth;
+                        let shimmer = if visible && p.y > min_y && p.y < max_y {
+                            let sway = fast_math::sin_cos(p.x * 0.035 + t_s1).0
+                                + 0.5 * fast_math::sin_cos(p.x * 0.08 + t_s2).0;
+                            let hem = height * (0.72 + 0.09 * sway);
+                            let above = (hem - p.y) * inv_half_h;
+                            if above <= 0.0 || above >= 1.0 {
+                                0.0
+                            } else {
+                                let rays = 0.6
+                                    + 0.4
+                                        * fast_math::sin_cos(p.x * 0.16 + sway * 2.0 + t_ray).0;
+                                (above * 12.0).min(1.0) * (1.0 - above) * rays
+                            }
+                        } else {
+                            0.0
+                        };
+                        (vx, vy, shimmer)
+                    },
+                );
+            }
+            Self::Breathe => {
+                let breath = 0.055 * (time * 0.45).cos();
+                let w_breath = width * breath;
+                let h_breath = height * breath;
+                let w_spin = width * 0.05;
+                let h_spin = height * 0.05;
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let nx = [
+                            ps[0].x * inv_w - 0.5,
+                            ps[1].x * inv_w - 0.5,
+                            ps[2].x * inv_w - 0.5,
+                            ps[3].x * inv_w - 0.5,
+                        ];
+                        let ny = [
+                            ps[0].y * inv_h - 0.5,
+                            ps[1].y * inv_h - 0.5,
+                            ps[2].y * inv_h - 0.5,
+                            ps[3].y * inv_h - 0.5,
+                        ];
+                        let (sx, _) = fast_math::sin_cos_x4([
+                            TAU * nx[0],
+                            TAU * nx[1],
+                            TAU * nx[2],
+                            TAU * nx[3],
+                        ]);
+                        let (sy, _) = fast_math::sin_cos_x4([
+                            TAU * ny[0],
+                            TAU * ny[1],
+                            TAU * ny[2],
+                            TAU * ny[3],
+                        ]);
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        for i in 0..4 {
+                            vx[i] = sx[i] * w_breath - ny[i] * w_spin;
+                            vy[i] = sy[i] * h_breath + nx[i] * h_spin;
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let nx = p.x * inv_w - 0.5;
+                        let ny = p.y * inv_h - 0.5;
+                        (
+                            fast_math::sin_cos(TAU * nx).0 * w_breath - ny * w_spin,
+                            fast_math::sin_cos(TAU * ny).0 * h_breath + nx * h_spin,
+                            1.0,
+                        )
+                    },
+                );
+            }
+            Self::Lanterns => {
+                step_lit_x4::<false, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let (sv, _) = fast_math::sin_cos_x4([
+                            time * (0.3 + 0.3 * ps[0].depth) + ps[0].phase,
+                            time * (0.3 + 0.3 * ps[1].depth) + ps[1].phase,
+                            time * (0.3 + 0.3 * ps[2].depth) + ps[2].phase,
+                            time * (0.3 + 0.3 * ps[3].depth) + ps[3].phase,
+                        ]);
+                        let (sf, _) = fast_math::sin_cos_x4([
+                            time * (0.8 + ps[0].depth) + ps[0].phase,
+                            time * (0.8 + ps[1].depth) + ps[1].phase,
+                            time * (0.8 + ps[2].depth) + ps[2].phase,
+                            time * (0.8 + ps[3].depth) + ps[3].phase,
+                        ]);
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        let mut shimmer = [0.0; 4];
+                        for i in 0..4 {
+                            vx[i] = 3.0 * sv[i];
+                            vy[i] = -3.0 - 6.0 * ps[i].depth;
+                            shimmer[i] = (0.25 + 0.75 * (ps[i].y * inv_h)) * (0.85 + 0.15 * sf[i]);
+                        }
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let vx =
+                            3.0 * fast_math::sin_cos(time * (0.3 + 0.3 * p.depth) + p.phase).0;
+                        let vy = -3.0 - 6.0 * p.depth;
+                        let shimmer = if visible {
+                            let flicker = 0.85
+                                + 0.15 * fast_math::sin_cos(time * (0.8 + p.depth) + p.phase).0;
+                            (0.25 + 0.75 * (p.y * inv_h)) * flicker
+                        } else {
+                            0.0
+                        };
+                        (vx, vy, shimmer)
+                    },
+                );
+            }
+            Self::Waterfall => {
+                const INV_FALL: f32 = 1.0 / FALL_SPEED;
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let shimmer = if visible {
+                        let level = history.level(p.y * INV_FALL, p.x * inv_w);
+                        0.1 + 0.9 * level * level
+                    } else {
+                        0.0
+                    };
+                    (0.0, FALL_SPEED, shimmer)
+                });
+            }
+            Self::Halo => {
+                let current = CurrentFrame::new(space, 140.0, 0.4);
+                let half_w = width * 0.5;
+                let half_h = height * 0.5;
+                const INV_PI: f32 = 1.0 / PI;
+                const INV_FALL: f32 = 1.0 / FALL_SPEED;
+                step_sound_drawn_x4(
+                    particles,
+                    space,
+                    dt,
+                    canvas,
+                    |ps| {
+                        let xs = [ps[0].x, ps[1].x, ps[2].x, ps[3].x];
+                        let ys = [ps[0].y, ps[1].y, ps[2].y, ps[3].y];
+                        let (vx, vy) = current.eval_x4(xs, ys);
+                        let mut ages = [0.0; 4];
+                        let mut pitches = [0.0; 4];
+                        for i in 0..4 {
+                            let dx = xs[i] - half_w;
+                            let dy = ys[i] - half_h;
+                            ages[i] = (dx * dx + dy * dy).sqrt() * INV_FALL;
+                            pitches[i] = fast_math::atan2(dx.abs(), dy) * INV_PI;
+                        }
+                        let mut shimmer = [0.0; 4];
+                        for i in 0..4 {
+                            let level = history.level(ages[i], pitches[i]);
+                            shimmer[i] = 0.1 + 0.9 * level * level;
+                        }
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let (vx, vy) = current.eval(p.x, p.y);
+                        let shimmer = if visible {
+                            let dx = p.x - half_w;
+                            let dy = p.y - half_h;
+                            let pitch = fast_math::atan2(dx.abs(), dy) * INV_PI;
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            let level = history.level(dist * INV_FALL, pitch);
+                            0.1 + 0.9 * level * level
+                        } else {
+                            0.0
+                        };
+                        (vx, vy, shimmer)
+                    },
+                );
+            }
+            Self::Ridges => {
+                let ridges = RidgesFrame::new(space, history);
+                let pi_inv_w = PI * inv_w;
+                step_sound_drawn_x4(
+                    particles,
+                    space,
+                    dt,
+                    canvas,
+                    |ps| {
+                        let (tapers, _) = fast_math::sin_cos_x4([
+                            ps[0].x * pi_inv_w,
+                            ps[1].x * pi_inv_w,
+                            ps[2].x * pi_inv_w,
+                            ps[3].x * pi_inv_w,
+                        ]);
+                        let mut vy = [0.0; 4];
+                        let mut shimmer = [0.0; 4];
+                        for i in 0..4 {
+                            let r_raw = (ps[i].y * ridges.rows_over_h) as usize;
+                            let across = ps[i].x * inv_w;
+                            let (h, base) = ridges.sample_row(r_raw, ps[i].y, across, history);
+                            let level = tapers[i] * h;
+                            let peak = level * (RIDGE_SPACING - 4.0);
+                            let target = base - peak + (ps[i].depth - 0.5) * 1.5;
+                            vy[i] = ((target - ps[i].y) * 3.0).clamp(-12.0, 12.0);
+                            shimmer[i] = 0.3 + 0.7 * level;
+                        }
+                        ([1.0; 4], vy, shimmer)
+                    },
+                    |p, visible| {
+                        let r_raw = (p.y * ridges.rows_over_h) as usize;
+                        let across = p.x * inv_w;
+                        let (h, base) = ridges.sample_row(r_raw, p.y, across, history);
+                        let level = fast_math::sin_cos(across * PI).0 * h;
+                        let peak = level * (RIDGE_SPACING - 4.0);
+                        let target = base - peak + (p.depth - 0.5) * 1.5;
+                        let vy = ((target - p.y) * 3.0).clamp(-12.0, 12.0);
+                        let shimmer = if visible { 0.3 + 0.7 * level } else { 0.0 };
+                        (1.0, vy, shimmer)
+                    },
+                );
+            }
+            Self::Reeds => {
+                let reeds = ReedsFrame::new(history, width);
+                step_sound_drawn(particles, space, dt, canvas, |p, visible| {
+                    let vy = -2.0 - 4.0 * p.depth;
+                    let shimmer = if visible {
+                        let up = 1.0 - p.y * inv_h;
+                        if up >= reeds.max_tip {
+                            0.0
+                        } else {
+                            let tip = 0.06 + 0.8 * reeds.sample(p.x);
+                            if up >= tip {
+                                0.0
+                            } else {
+                                let inside = ((tip - up) * 12.5).min(1.0);
+                                inside * (0.25 + 0.75 * up / tip)
+                            }
+                        }
+                    } else {
+                        0.0
+                    };
+                    (0.0, vy, shimmer)
+                });
+            }
+            Self::Eddies => {
+                let frame = morph.eddies_frame(space);
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        for i in 0..4 {
+                            let (fx, fy) = frame.eval(ps[i].x, ps[i].y);
+                            let pace = 8.0 + 6.0 * ps[i].depth;
+                            vx[i] = fx * pace;
+                            vy[i] = fy * pace;
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let (vx, vy) = frame.eval(p.x, p.y);
+                        let pace = 8.0 + 6.0 * p.depth;
+                        (vx * pace, vy * pace, 1.0)
+                    },
+                );
+            }
+            Self::River => {
+                let frame = morph.meander_frame(space);
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        for i in 0..4 {
+                            let (fx, fy) = frame.eval(ps[i].x, ps[i].y);
+                            vx[i] = fx * 8.0;
+                            vy[i] = fy * 8.0 + 11.0;
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let (vx, vy) = frame.eval(p.x, p.y);
+                        (vx * 8.0, vy * 8.0 + 11.0, 1.0)
+                    },
+                );
+            }
+            Self::Chladni => {
+                let frame = morph.plate_frame(space);
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        for i in 0..4 {
+                            let (fx, fy) = sand_drift_fast(frame.to_still_line(ps[i].x, ps[i].y));
+                            vx[i] = fx;
+                            vy[i] = fy;
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let (vx, vy) = sand_drift_fast(frame.to_still_line(p.x, p.y));
+                        (vx, vy, 1.0)
+                    },
+                );
+            }
+            Self::Mandala => {
+                let frame = morph.rosette_frame(space);
+                step_lit_x4::<true, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        for i in 0..4 {
+                            let (fx, fy) =
+                                sand_drift_fast(frame.to_still_rosette(ps[i].x, ps[i].y));
+                            vx[i] = fx;
+                            vy[i] = fy;
+                        }
+                        (vx, vy, [1.0; 4])
+                    },
+                    |p, _| {
+                        let (vx, vy) = sand_drift_fast(frame.to_still_rosette(p.x, p.y));
+                        (vx, vy, 1.0)
+                    },
+                );
+            }
+            Self::BlackHole => {
+                let frame = BlackHoleFrame::new(space);
+                step_sound_drawn(particles, space, dt, canvas, |p, _| {
+                    frame.evaluate(p, history)
+                });
+            }
+            Self::Incense => {
+                let frame = IncenseFrame::new(space);
+                step_sound_drawn(particles, space, dt, canvas, |p, _| {
+                    frame.evaluate(p, history)
+                });
+            }
+            Self::Harmonograph => {
+                let frame = morph.pendulum_frame();
+                let half_w = width * 0.5;
+                let half_h = height * 0.5;
+                let w_47 = width * 0.47;
+                let h_47 = height * 0.47;
+                let t_now = time * 0.03;
+                let t_soon = (time + LOOK_AHEAD_SECS) * 0.03;
+                step_lit_x4::<false, _, _>(
+                    particles,
+                    space,
+                    dt,
+                    share,
+                    sound,
+                    canvas,
+                    |ps| {
+                        let mut vx = [0.0; 4];
+                        let mut vy = [0.0; 4];
+                        let mut shimmer = [0.0; 4];
+                        for i in 0..4 {
+                            let p = &ps[i];
+                            let strand = (p.depth * 6.0).floor();
+                            let size = 1.0 - 0.05 * strand;
+                            let sx = w_47 * size;
+                            let sy = h_47 * size;
+                            let (ax0, ay0) = frame.pendulums(p.phase + t_now);
+                            let (ax1, ay1) = frame.pendulums(p.phase + t_soon);
+                            let now = (half_w + sx * ax0, half_h + sy * ay0);
+                            let soon = (half_w + sx * ax1, half_h + sy * ay1);
+                            let (fx, fy) = glide_from(p, now, soon);
+                            vx[i] = fx;
+                            vy[i] = fy;
+                            shimmer[i] = arrival_fast(p, now);
+                        }
+                        (vx, vy, shimmer)
+                    },
+                    |p, visible| {
+                        let strand = (p.depth * 6.0).floor();
+                        let size = 1.0 - 0.05 * strand;
+                        let sx = w_47 * size;
+                        let sy = h_47 * size;
+                        let (ax0, ay0) = frame.pendulums(p.phase + t_now);
+                        let (ax1, ay1) = frame.pendulums(p.phase + t_soon);
+                        let now = (half_w + sx * ax0, half_h + sy * ay0);
+                        let soon = (half_w + sx * ax1, half_h + sy * ay1);
+                        let (vx, vy) = glide_from(p, now, soon);
+                        let shimmer = if visible { arrival_fast(p, now) } else { 0.0 };
+                        (vx, vy, shimmer)
+                    },
+                );
+            }
+        }
+    }
+}
+
+const LOOK_AHEAD_SECS: f32 = 0.03;
+const INV_LOOK_AHEAD_SECS: f32 = 1.0 / LOOK_AHEAD_SECS;
+
+#[inline(always)]
+fn sand_drift_fast((dx, dy): (f32, f32)) -> (f32, f32) {
+    let pace = 7.0 / (7.0 + (dx * dx + dy * dy).sqrt());
+    (dx * pace, dy * pace)
+}
+
+#[inline(always)]
+fn glide_from(particle: &Particle, now: (f32, f32), soon: (f32, f32)) -> (f32, f32) {
+    const TOP_SPEED: f32 = 35.0;
+    let vx = (soon.0 - now.0) * INV_LOOK_AHEAD_SECS + (now.0 - particle.x) * 4.0;
+    let vy = (soon.1 - now.1) * INV_LOOK_AHEAD_SECS + (now.1 - particle.y) * 4.0;
+    let speed = (vx * vx + vy * vy).sqrt().max(0.01);
+    let pace = (TOP_SPEED / speed).min(1.0);
+    (vx * pace, vy * pace)
+}
+
+#[inline(always)]
+fn arrival_fast(particle: &Particle, place: (f32, f32)) -> f32 {
+    let dx = place.0 - particle.x;
+    let dy = place.1 - particle.y;
+    let d2 = dx * dx + dy * dy;
+    if d2 <= 4.0 {
+        1.0
+    } else {
+        fast_math::exp(-(d2.sqrt() - 2.0) * (1.0 / 1.2))
+    }
+}
+
+const CURRENT_TABLE_LEN: usize = 8;
+const CURRENT_TABLE_MASK: usize = CURRENT_TABLE_LEN - 1;
+
+#[derive(Clone, Copy, Default)]
+struct CurrentWave {
+    abs_m: usize,
+    abs_n: usize,
+    cos_phi: f32,
+    s_phi_m: f32,
+    s_phi_n: f32,
+    c_phi_mn: f32,
+    ax: f32,
+    ay: f32,
+    kx_tau: f32,
+    ky_tau: f32,
+    phi: f32,
+}
+
+struct CurrentFrame {
+    waves: [CurrentWave; 4],
+    inv_w_tau: f32,
+    inv_h_tau: f32,
+    max_m: usize,
+    max_n: usize,
+    use_harmonics: bool,
+}
+
+impl CurrentFrame {
+    fn new(space: Space, wavelength: f32, scale: f32) -> Self {
+        const WAVES: [(f32, f32, f32); 4] = [
+            (0.96, 0.28, 0.11),
+            (-0.59, 1.16, -0.08),
+            (0.43, -0.43, 0.05),
+            (0.08, 0.79, 0.07),
+        ];
+        let mut waves = [CurrentWave::default(); 4];
+        let mut max_m = 0usize;
+        let mut max_n = 0usize;
+        let inv_w = 1.0 / space.width;
+        let inv_h = 1.0 / space.height;
+
+        for (i, (across, down, drift)) in WAVES.into_iter().enumerate() {
+            let across = (across * space.width / wavelength).round();
+            let down = (down * space.height / wavelength).round();
+            let (kx, ky) = (across * inv_w, down * inv_h);
+            let length = kx.hypot(ky);
+            if length == 0.0 {
+                continue;
+            }
+            let abs_m = across.abs() as usize;
+            let abs_n = down.abs() as usize;
+            max_m = max_m.max(abs_m);
+            max_n = max_n.max(abs_n);
+            let phi = space.time * drift * TAU;
+            let (sin_phi, cos_phi) = phi.sin_cos();
+            let sign_m = if across < 0.0 { -1.0 } else { 1.0 };
+            let sign_n = if down < 0.0 { -1.0 } else { 1.0 };
+            let coeff = 0.7 * scale / length;
+            waves[i] = CurrentWave {
+                abs_m,
+                abs_n,
+                cos_phi,
+                s_phi_m: sign_m * sin_phi,
+                s_phi_n: sign_n * sin_phi,
+                c_phi_mn: sign_m * sign_n * cos_phi,
+                ax: ky * coeff,
+                ay: -kx * coeff,
+                kx_tau: kx * TAU,
+                ky_tau: ky * TAU,
+                phi,
+            };
+        }
+
+        Self {
+            waves,
+            inv_w_tau: TAU * inv_w,
+            inv_h_tau: TAU * inv_h,
+            max_m,
+            max_n,
+            use_harmonics: max_m < CURRENT_TABLE_LEN && max_n < CURRENT_TABLE_LEN,
+        }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.use_harmonics {
+            let mut cx = [0.0f32; CURRENT_TABLE_LEN];
+            let mut sx = [0.0f32; CURRENT_TABLE_LEN];
+            cx[0] = 1.0;
+            if self.max_m >= 1 {
+                let (s1, c1) = fast_math::sin_cos(x * self.inv_w_tau);
+                cx[1] = c1;
+                sx[1] = s1;
+                let mut k = 2;
+                while k <= self.max_m {
+                    cx[k] = cx[k - 1] * c1 - sx[k - 1] * s1;
+                    sx[k] = sx[k - 1] * c1 + cx[k - 1] * s1;
+                    k += 1;
+                }
+            }
+
+            let mut cy = [0.0f32; CURRENT_TABLE_LEN];
+            let mut sy = [0.0f32; CURRENT_TABLE_LEN];
+            cy[0] = 1.0;
+            if self.max_n >= 1 {
+                let (s1, c1) = fast_math::sin_cos(y * self.inv_h_tau);
+                cy[1] = c1;
+                sy[1] = s1;
+                let mut k = 2;
+                while k <= self.max_n {
+                    cy[k] = cy[k - 1] * c1 - sy[k - 1] * s1;
+                    sy[k] = sy[k - 1] * c1 + cy[k - 1] * s1;
+                    k += 1;
+                }
+            }
+
+            let mut fx = 0.0f32;
+            let mut fy = 0.0f32;
+            for w in &self.waves {
+                let m = w.abs_m & CURRENT_TABLE_MASK;
+                let n = w.abs_n & CURRENT_TABLE_MASK;
+                let cm = cx[m];
+                let sm = sx[m];
+                let cn = cy[n];
+                let sn = sy[n];
+                let wave =
+                    cm * (cn * w.cos_phi - sn * w.s_phi_n) - sm * (cn * w.s_phi_m + sn * w.c_phi_mn);
+                fx += w.ax * wave;
+                fy += w.ay * wave;
+            }
+            (fx, fy)
+        } else {
+            let mut fx = 0.0f32;
+            let mut fy = 0.0f32;
+            for w in &self.waves {
+                if w.ax != 0.0 || w.ay != 0.0 {
+                    let wave = fast_math::sin_cos(x * w.kx_tau + y * w.ky_tau + w.phi).1;
+                    fx += w.ax * wave;
+                    fy += w.ay * wave;
+                }
+            }
+            (fx, fy)
+        }
+    }
+
+    #[inline(always)]
+    fn eval_x4(&self, xs: [f32; 4], ys: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+        if self.use_harmonics {
+            let mut cx = [[0.0f32; 4]; CURRENT_TABLE_LEN];
+            let mut sx = [[0.0f32; 4]; CURRENT_TABLE_LEN];
+            cx[0] = [1.0; 4];
+            if self.max_m >= 1 {
+                let (s1, c1) = fast_math::sin_cos_x4([
+                    xs[0] * self.inv_w_tau,
+                    xs[1] * self.inv_w_tau,
+                    xs[2] * self.inv_w_tau,
+                    xs[3] * self.inv_w_tau,
+                ]);
+                cx[1] = c1;
+                sx[1] = s1;
+                let mut k = 2;
+                while k <= self.max_m {
+                    for i in 0..4 {
+                        cx[k][i] = cx[k - 1][i] * c1[i] - sx[k - 1][i] * s1[i];
+                        sx[k][i] = sx[k - 1][i] * c1[i] + cx[k - 1][i] * s1[i];
+                    }
+                    k += 1;
+                }
+            }
+
+            let mut cy = [[0.0f32; 4]; CURRENT_TABLE_LEN];
+            let mut sy = [[0.0f32; 4]; CURRENT_TABLE_LEN];
+            cy[0] = [1.0; 4];
+            if self.max_n >= 1 {
+                let (s1, c1) = fast_math::sin_cos_x4([
+                    ys[0] * self.inv_h_tau,
+                    ys[1] * self.inv_h_tau,
+                    ys[2] * self.inv_h_tau,
+                    ys[3] * self.inv_h_tau,
+                ]);
+                cy[1] = c1;
+                sy[1] = s1;
+                let mut k = 2;
+                while k <= self.max_n {
+                    for i in 0..4 {
+                        cy[k][i] = cy[k - 1][i] * c1[i] - sy[k - 1][i] * s1[i];
+                        sy[k][i] = sy[k - 1][i] * c1[i] + cy[k - 1][i] * s1[i];
+                    }
+                    k += 1;
+                }
+            }
+
+            let mut fx = [0.0f32; 4];
+            let mut fy = [0.0f32; 4];
+            for w in &self.waves {
+                let m = w.abs_m & CURRENT_TABLE_MASK;
+                let n = w.abs_n & CURRENT_TABLE_MASK;
+                let cm = cx[m];
+                let sm = sx[m];
+                let cn = cy[n];
+                let sn = sy[n];
+                for i in 0..4 {
+                    let wave = cm[i] * (cn[i] * w.cos_phi - sn[i] * w.s_phi_n)
+                        - sm[i] * (cn[i] * w.s_phi_m + sn[i] * w.c_phi_mn);
+                    fx[i] += w.ax * wave;
+                    fy[i] += w.ay * wave;
+                }
+            }
+            (fx, fy)
+        } else {
+            let mut fx = [0.0f32; 4];
+            let mut fy = [0.0f32; 4];
+            for i in 0..4 {
+                let (x, y) = self.eval(xs[i], ys[i]);
+                fx[i] = x;
+                fy[i] = y;
+            }
+            (fx, fy)
+        }
+    }
+}
+
+const RIPPLE_GRID_X: usize = 32;
+const RIPPLE_GRID_Y: usize = 32;
+
+#[derive(Clone, Copy, Default)]
+struct RippleDrop {
+    x: f32,
+    y: f32,
+    radius: f32,
+    fade: f32,
+    r_min_sq: f32,
+    r_max_sq: f32,
+}
+
+struct RipplesFrame {
+    drops: [RippleDrop; 12],
+    grid: [u16; RIPPLE_GRID_X * RIPPLE_GRID_Y],
+    x_to_cell: f32,
+    y_to_cell: f32,
+}
+
+impl RipplesFrame {
+    fn new(space: Space) -> Self {
+        const LIFE_SECS: f32 = 10.0;
+        const RING_SPEED: f32 = 9.0;
+        const DOTS_PER_DROP: f32 = 6000.0;
+        const BAND: f32 = 15.0;
+
+        let total = (space.width * space.height / DOTS_PER_DROP).clamp(2.0, 12.0) as usize;
+        let mut drops = [RippleDrop::default(); 12];
+        let mut count = 0usize;
+        let base_turns = space.time / LIFE_SECS;
+        let inv_total = 1.0 / total as f32;
+
+        for drop in 0..total {
+            let turns = base_turns + drop as f32 * inv_total;
+            let age = turns.fract();
+            let fade = (1.0 - age).sqrt();
+            if fade <= 1e-6 {
+                continue;
+            }
+            let seed = turns.floor() * 12.0 + drop as f32;
+            let x = (seed * 0.618_034).fract() * space.width;
+            let y = (seed * 0.754_878).fract() * space.height;
+            let radius = age * (LIFE_SECS * RING_SPEED);
+            let r_min = (radius - BAND).max(0.0);
+            let r_max = radius + BAND;
+            drops[count] = RippleDrop {
+                x,
+                y,
+                radius,
+                fade,
+                r_min_sq: r_min * r_min,
+                r_max_sq: r_max * r_max,
+            };
+            count += 1;
+        }
+
+        let mut grid = [0u16; RIPPLE_GRID_X * RIPPLE_GRID_Y];
+        let x_to_cell = RIPPLE_GRID_X as f32 / space.width;
+        let y_to_cell = RIPPLE_GRID_Y as f32 / space.height;
+        let cell_w = space.width / RIPPLE_GRID_X as f32;
+        let cell_h = space.height / RIPPLE_GRID_Y as f32;
+        for (idx, drop) in drops[..count].iter().enumerate() {
+            let bit = 1u16 << idx;
+            let r_max = drop.radius + BAND;
+            let cy0 = (((drop.y - r_max) * y_to_cell).floor().max(0.0) as usize)
+                .min(RIPPLE_GRID_Y - 1);
+            let cy1 = (((drop.y + r_max) * y_to_cell).floor().max(0.0) as usize)
+                .min(RIPPLE_GRID_Y - 1);
+            let cx0 = (((drop.x - r_max) * x_to_cell).floor().max(0.0) as usize)
+                .min(RIPPLE_GRID_X - 1);
+            let cx1 = (((drop.x + r_max) * x_to_cell).floor().max(0.0) as usize)
+                .min(RIPPLE_GRID_X - 1);
+            for cy in cy0..=cy1 {
+                let y0 = cy as f32 * cell_h;
+                let y1 = y0 + cell_h;
+                let ny = drop.y.clamp(y0, y1) - drop.y;
+                let min_dy2 = ny * ny;
+                if min_dy2 > drop.r_max_sq {
+                    continue;
+                }
+                let fy = (drop.y - y0).abs().max((drop.y - y1).abs());
+                let max_dy2 = fy * fy;
+                let row_off = cy * RIPPLE_GRID_X;
+                for cx in cx0..=cx1 {
+                    let x0 = cx as f32 * cell_w;
+                    let x1 = x0 + cell_w;
+                    let nx = drop.x.clamp(x0, x1) - drop.x;
+                    let min_d2 = nx * nx + min_dy2;
+                    if min_d2 > drop.r_max_sq {
+                        continue;
+                    }
+                    let fx = (drop.x - x0).abs().max((drop.x - x1).abs());
+                    let max_d2 = fx * fx + max_dy2;
+                    if max_d2 >= drop.r_min_sq {
+                        grid[row_off + cx] |= bit;
+                    }
+                }
+            }
+        }
+
+        Self {
+            drops,
+            grid,
+            x_to_cell,
+            y_to_cell,
+        }
+    }
+
+    #[inline(always)]
+    fn eval(&self, x: f32, y: f32) -> f32 {
+        let cx = ((x * self.x_to_cell) as usize).min(RIPPLE_GRID_X - 1);
+        let cy = ((y * self.y_to_cell) as usize).min(RIPPLE_GRID_Y - 1);
+        let mut mask = self.grid[(cy << 5) | cx];
+        if mask == 0 {
+            return 0.05;
+        }
+        let mut light = 0.0f32;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let drop = &self.drops[idx];
+            let dx = x - drop.x;
+            let dy = y - drop.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 >= drop.r_min_sq && d2 <= drop.r_max_sq {
+                let from_ring = d2.sqrt() - drop.radius;
+                light += fast_math::exp(-(from_ring * from_ring) * 0.0625) * drop.fade;
+                if light >= 0.95 {
+                    return 1.0;
+                }
+            }
+        }
+        (0.05 + light).min(1.0)
+    }
+}
+
+const HISTORY_BANDS: usize = 24;
+const MAX_HISTORY_BAND_F: f32 = (HISTORY_BANDS - 1) as f32;
+
+#[inline(always)]
+fn sample_history_bands(history: &History, age: f32) -> [f32; HISTORY_BANDS] {
+    std::array::from_fn(|i| {
+        let mut p = i as f32 / MAX_HISTORY_BAND_F;
+        if i > 0 && i < HISTORY_BANDS - 1 && (p * MAX_HISTORY_BAND_F) < (i as f32) {
+            p = p.next_up();
+        }
+        history.level(age, p)
+    })
+}
+
+#[inline(always)]
+fn interp_bands(bands: &[f32; HISTORY_BANDS], pos: f32) -> f32 {
+    let band = (pos as usize).min(HISTORY_BANDS - 2);
+    let mix = pos - band as f32;
+    bands[band] + (bands[band + 1] - bands[band]) * mix
+}
+
+struct ReedsFrame {
+    bands: [f32; HISTORY_BANDS],
+    x_to_band: f32,
+    max_tip: f32,
+}
+
+impl ReedsFrame {
+    fn new(history: &History, width: f32) -> Self {
+        let bands = sample_history_bands(history, 0.0);
+        let max_level = bands.iter().copied().fold(0.0f32, f32::max);
+        Self {
+            bands,
+            x_to_band: (HISTORY_BANDS - 1) as f32 / width,
+            max_tip: 0.06 + 0.8 * max_level,
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&self, x: f32) -> f32 {
+        let pos = (x * self.x_to_band).clamp(0.0, (HISTORY_BANDS - 1) as f32);
+        interp_bands(&self.bands, pos)
+    }
+}
+
+const MAX_RIDGE_ROWS: usize = 32;
+
+struct RidgesFrame {
+    rows: f32,
+    rows_usize: usize,
+    rows_over_h: f32,
+    row_h: f32,
+    row_base: [f32; MAX_RIDGE_ROWS],
+    row_bands: [[f32; HISTORY_BANDS]; MAX_RIDGE_ROWS],
+    cached: bool,
+}
+
+impl RidgesFrame {
+    fn new(space: Space, history: &History) -> Self {
+        const ROW_DELAY_SECS: f32 = 0.6;
+        let rows = ridge_rows(space.height);
+        let rows_usize = rows as usize;
+        let row_h = space.height / rows;
+        let cached = rows_usize <= MAX_RIDGE_ROWS;
+        let mut row_bands = [[0.0f32; HISTORY_BANDS]; MAX_RIDGE_ROWS];
+        let mut row_base = [0.0f32; MAX_RIDGE_ROWS];
+        if cached {
+            for r in 0..rows_usize {
+                let rows_behind = rows - 1.0 - r as f32;
+                row_bands[r] = sample_history_bands(history, rows_behind * ROW_DELAY_SECS);
+                row_base[r] = (r as f32 + 1.0) * row_h - 2.0;
+            }
+        }
+        Self {
+            rows,
+            rows_usize,
+            rows_over_h: rows / space.height,
+            row_h,
+            row_base,
+            row_bands,
+            cached,
+        }
+    }
+
+    #[inline(always)]
+    fn sample_row(&self, r_raw: usize, y: f32, across: f32, history: &History) -> (f32, f32) {
+        const ROW_DELAY_SECS: f32 = 0.6;
+        if self.cached {
+            let r = r_raw.min(self.rows_usize - 1);
+            let pos = across.clamp(0.0, 1.0) * MAX_HISTORY_BAND_F;
+            let h = interp_bands(&self.row_bands[r], pos);
+            (h, self.row_base[r])
+        } else {
+            let row_f = (y * self.rows_over_h).floor();
+            let rows_behind = self.rows - 1.0 - row_f;
+            let h = history.level(rows_behind * ROW_DELAY_SECS, across);
+            (h, (row_f + 1.0) * self.row_h - 2.0)
         }
     }
 }

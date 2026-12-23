@@ -1,5 +1,6 @@
 pub mod black_hole;
 pub mod canvas;
+pub mod fast_math;
 pub mod field;
 pub mod history;
 pub mod incense;
