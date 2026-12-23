@@ -3,7 +3,7 @@ use std::f32::consts::{PI, TAU};
 use clap::ValueEnum;
 
 use crate::{
-    field::{Particle, Space},
+    field::{Memory, Particle, Space},
     history::History,
 };
 
@@ -39,6 +39,14 @@ pub enum Pattern {
     Ridges,
     /// Reeds that grow with the loudness of each pitch
     Reeds,
+    /// Swirls that slowly take on the shape of the sound
+    Eddies,
+    /// A stream whose bends follow the sound
+    River,
+    /// Sand gathering on the still lines of a vibrating plate
+    Chladni,
+    /// Paths around a flower whose petals follow the sound
+    Petals,
 }
 
 impl Pattern {
@@ -59,6 +67,10 @@ impl Pattern {
             Self::Halo => 0.4,
             Self::Ridges => 0.3,
             Self::Reeds => 0.8,
+            Self::Eddies => 1.2,
+            Self::River => 1.0,
+            Self::Chladni => 0.5,
+            Self::Petals => 1.0,
         }
     }
 
@@ -80,6 +92,10 @@ impl Pattern {
             Self::Halo => 14.0,
             Self::Ridges => 5.0,
             Self::Reeds => 4.0,
+            Self::Eddies => 0.6,
+            Self::River => 0.6,
+            Self::Chladni => 3.0,
+            Self::Petals => 0.7,
         }
     }
 
@@ -92,7 +108,7 @@ impl Pattern {
     }
 
     /// Dots per second.
-    pub fn velocity(self, particle: &Particle, space: Space, history: &History) -> (f32, f32) {
+    pub fn velocity(self, particle: &Particle, space: Space, memory: &Memory) -> (f32, f32) {
         let Particle {
             x, y, depth, phase, ..
         } = *particle;
@@ -102,6 +118,7 @@ impl Pattern {
             time,
         } = space;
         let (nx, ny) = space.centred(particle);
+        let Memory { history, morph } = memory;
         match self {
             Self::Flow => {
                 let (vx, vy) = current(x, y, space, 90.0);
@@ -173,11 +190,30 @@ impl Pattern {
                 (1.0, ((target - y) * 3.0).clamp(-12.0, 12.0))
             }
             Self::Reeds => (0.0, -2.0 - 4.0 * depth),
+            Self::Eddies => {
+                let (vx, vy) = morph.eddies(x, y, space);
+                let pace = 8.0 + 6.0 * depth;
+                (vx * pace, vy * pace)
+            }
+            Self::River => {
+                let (vx, vy) = morph.meander(x, y, space);
+                (vx * 8.0, vy * 8.0 + 11.0)
+            }
+            Self::Chladni => {
+                let (dx, dy) = morph.to_still_line(x, y, space);
+                let pace = 7.0 / (7.0 + dx.hypot(dy));
+                (dx * pace, dy * pace)
+            }
+            Self::Petals => {
+                let (vx, vy) = morph.petals(nx, ny, space);
+                let pace = 4.0 + 2.5 * depth;
+                (vx * pace, vy * pace)
+            }
         }
     }
 
     /// Brightness from 0 to 1.
-    pub fn shimmer(self, particle: &Particle, space: Space, history: &History) -> f32 {
+    pub fn shimmer(self, particle: &Particle, space: Space, memory: &Memory) -> f32 {
         let Particle {
             x, y, depth, phase, ..
         } = *particle;
@@ -186,6 +222,7 @@ impl Pattern {
             height,
             time,
         } = space;
+        let history = &memory.history;
         match self {
             Self::Orbit => {
                 let (nx, ny) = space.centred(particle);
@@ -225,7 +262,15 @@ impl Pattern {
                 let flicker = 0.85 + 0.15 * (time * (0.8 + depth) + phase).sin();
                 (0.25 + 0.75 * y / height) * flicker
             }
-            Self::Flow | Self::Drift | Self::Waves | Self::Rain | Self::Breathe => 1.0,
+            Self::Flow
+            | Self::Drift
+            | Self::Waves
+            | Self::Rain
+            | Self::Breathe
+            | Self::Eddies
+            | Self::River
+            | Self::Chladni
+            | Self::Petals => 1.0,
         }
     }
 }
@@ -317,7 +362,7 @@ mod tests {
     use super::*;
     use crate::{canvas::Canvas, field::Field};
 
-    fn settled(pattern: Pattern, seconds: f32) -> (Vec<Particle>, Space, History) {
+    fn settled(pattern: Pattern, seconds: f32) -> (Vec<Particle>, Space, Memory) {
         const DT: f32 = 1.0 / 30.0;
         fastrand::seed(7);
         let mut canvas = Canvas::default();
@@ -334,7 +379,10 @@ mod tests {
     #[test]
     fn free_flowing_patterns_keep_the_canvas_evenly_filled() {
         for pattern in Pattern::value_variants() {
-            if matches!(pattern, Pattern::Waves | Pattern::Helix | Pattern::Breathe) {
+            if matches!(
+                pattern,
+                Pattern::Waves | Pattern::Helix | Pattern::Breathe | Pattern::Chladni
+            ) {
                 continue;
             }
             let (particles, space, _) = settled(*pattern, 120.0);
@@ -359,6 +407,8 @@ mod tests {
             Pattern::Drift,
             Pattern::Fireflies,
             Pattern::Ripples,
+            Pattern::Eddies,
+            Pattern::River,
         ] {
             let (particles, space, _) = settled(pattern, 120.0);
             let margin = 4.0;
@@ -391,11 +441,11 @@ mod tests {
     #[test]
     fn every_pattern_stays_calm() {
         for pattern in Pattern::value_variants() {
-            let (particles, space, history) = settled(*pattern, 20.0);
+            let (particles, space, memory) = settled(*pattern, 20.0);
             for particle in &particles {
-                let (vx, vy) = pattern.velocity(particle, space, &history);
+                let (vx, vy) = pattern.velocity(particle, space, &memory);
                 assert!(vx.hypot(vy) < 40.0, "{pattern:?}: {vx} {vy}");
-                let glow = pattern.shimmer(particle, space, &history);
+                let glow = pattern.shimmer(particle, space, &memory);
                 assert!((0.0..=1.0).contains(&glow), "{pattern:?}: {glow}");
             }
         }

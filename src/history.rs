@@ -35,11 +35,12 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound::Sound;
 
     #[test]
     fn sound_ages_as_time_passes() {
         let mut history = History::default();
-        let burst = Levels::idle(3.0);
+        let burst = Sound::idle(3.0).levels;
         history.record(TICK_SECS, burst);
         for _ in 0..40 {
             history.record(TICK_SECS, Levels::default());

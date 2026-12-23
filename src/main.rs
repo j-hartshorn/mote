@@ -2,6 +2,7 @@ mod canvas;
 mod field;
 mod history;
 mod menu;
+mod morph;
 mod palette;
 mod pattern;
 mod sound;
@@ -321,7 +322,7 @@ impl App {
             self.pattern,
             COVERAGES[self.density],
             dt * SPEEDS[self.speed],
-            self.listener.as_ref().map(Listener::levels),
+            self.listener.as_ref().map(Listener::sound),
             &mut self.canvas,
         );
         self.canvas.settle(dt, self.pattern.trail_secs());
@@ -406,7 +407,7 @@ mod tests {
     fn patterns_cycle_both_ways() {
         let mut app = app();
         press(&mut app, KeyCode::Char('P'));
-        assert_eq!(app.pattern, Pattern::Reeds);
+        assert_eq!(app.pattern, Pattern::Petals);
         press(&mut app, KeyCode::Char('p'));
         assert_eq!(app.pattern, Pattern::Flow);
     }
@@ -466,7 +467,7 @@ mod tests {
         let mut app = app();
         hold_for(&mut app, KeyCode::Char('P'), Duration::ZERO);
         release(&mut app, KeyCode::Char('p'));
-        assert_eq!(app.pattern, Pattern::Reeds);
+        assert_eq!(app.pattern, Pattern::Petals);
         assert!(app.hold.is_none());
     }
 

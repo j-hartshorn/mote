@@ -1,6 +1,12 @@
 use std::f32::consts::TAU;
 
-use crate::{canvas::Canvas, history::History, pattern::Pattern, sound::Levels};
+use crate::{
+    canvas::Canvas,
+    history::History,
+    morph::Morph,
+    pattern::Pattern,
+    sound::{Levels, Sound},
+};
 
 const FADE_SECS: f32 = 2.5;
 
@@ -49,13 +55,20 @@ impl Space {
     }
 }
 
+/// What the field remembers of the sound so far.
+#[derive(Default)]
+pub struct Memory {
+    pub history: History,
+    pub morph: Morph,
+}
+
 /// Particles that persist across patterns, so switching pattern bends their paths
 /// rather than restarting the scene.
 #[derive(Default)]
 pub struct Field {
     particles: Vec<Particle>,
     space: Space,
-    history: History,
+    memory: Memory,
 }
 
 impl Field {
@@ -74,7 +87,7 @@ impl Field {
         pattern: Pattern,
         coverage: f32,
         dt: f32,
-        levels: Option<Levels>,
+        sound: Option<Sound>,
         canvas: &mut Canvas,
     ) {
         self.populate(
@@ -83,8 +96,9 @@ impl Field {
 
         self.space.time += dt;
         let space = self.space;
-        self.history
-            .record(dt, levels.unwrap_or_else(|| Levels::idle(space.time)));
+        let heard = sound.unwrap_or_else(|| Sound::idle(space.time));
+        self.memory.history.record(dt, heard.levels);
+        self.memory.morph.follow(dt, &heard.loudness);
 
         for particle in &mut self.particles {
             particle.age += dt;
@@ -92,12 +106,13 @@ impl Field {
                 *particle = Particle::spawn(space);
             }
 
-            let (vx, vy) = pattern.velocity(particle, space, &self.history);
-            let shimmer = pattern.shimmer(particle, space, &self.history);
+            let (vx, vy) = pattern.velocity(particle, space, &self.memory);
+            let shimmer = pattern.shimmer(particle, space, &self.memory);
             let (light, tone) = if pattern.draws_sound() {
                 (shimmer, shimmer)
             } else {
-                let sparkle = levels.map_or(1.0, |levels| twinkle(particle, levels, space.time));
+                let sparkle =
+                    sound.map_or(1.0, |sound| twinkle(particle, sound.levels, space.time));
                 let light = (0.5 + 0.5 * particle.depth) * shimmer * sparkle;
                 (light, tone(particle, space))
             };
@@ -115,8 +130,8 @@ impl Field {
     }
 
     #[cfg(test)]
-    pub fn into_parts(self) -> (Vec<Particle>, Space, History) {
-        (self.particles, self.space, self.history)
+    pub fn into_parts(self) -> (Vec<Particle>, Space, Memory) {
+        (self.particles, self.space, self.memory)
     }
 
     fn populate(&mut self, count: usize) {
@@ -150,7 +165,7 @@ mod tests {
 
     const DT: f32 = 1.0 / 30.0;
 
-    fn run(pattern: Pattern, seconds: f32, levels: Option<Levels>) -> Field {
+    fn run(pattern: Pattern, seconds: f32, sound: Option<Sound>) -> Field {
         fastrand::seed(7);
         let mut canvas = Canvas::default();
         canvas.resize(40, 50);
@@ -158,7 +173,7 @@ mod tests {
         let mut field = Field::default();
         field.resize(width, height);
         for _ in 0..(seconds / DT) as usize {
-            field.step(pattern, 0.02, DT, levels, &mut canvas);
+            field.step(pattern, 0.02, DT, sound, &mut canvas);
         }
         field
     }
@@ -166,7 +181,7 @@ mod tests {
     #[test]
     fn sound_never_changes_how_particles_move() {
         let silent = run(Pattern::Flow, 5.0, None);
-        let listening = run(Pattern::Flow, 5.0, Some(Levels::default()));
+        let listening = run(Pattern::Flow, 5.0, Some(Sound::default()));
         let positions =
             |field: &Field| -> Vec<_> { field.particles.iter().map(|p| (p.x, p.y)).collect() };
         assert_eq!(positions(&silent), positions(&listening));

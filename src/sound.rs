@@ -15,7 +15,7 @@ use cpal::{
 const BANDS: usize = 24;
 const BANDS_PER_OCTAVE: f32 = 3.0;
 
-/// How loud each third of an octave is right now, from 0 to 1, relative to its own last few seconds.
+/// One value for each third of an octave.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Levels([f32; BANDS]);
 
@@ -28,11 +28,46 @@ impl Levels {
         self.0[band] + (self.0[band + 1] - self.0[band]) * mix
     }
 
-    /// Slow, wandering levels to draw when there's nothing to listen to.
-    pub fn idle(time: f32) -> Self {
+    fn idle(time: f32) -> Self {
         Self(std::array::from_fn(|band| {
             let band = band as f32;
             ((band * 0.37 + time * 0.5).sin() * (band * 0.16 - time * 0.31).cos()).powi(2)
+        }))
+    }
+}
+
+/// What can be heard right now.
+#[derive(Clone, Copy, Default)]
+pub struct Sound {
+    /// Loudness from 0 to 1, each band relative to its own last few seconds.
+    pub levels: Levels,
+    /// Loudness on one scale, so bands can be compared with each other.
+    pub loudness: Levels,
+}
+
+impl Sound {
+    /// Something gentle to draw when there's nothing to listen to.
+    pub fn idle(time: f32) -> Self {
+        Self {
+            levels: Levels::idle(time),
+            loudness: Levels::idle(time * 0.15),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SharedLevels([AtomicU32; BANDS]);
+
+impl SharedLevels {
+    fn store(&self, levels: Levels) {
+        for (shared, level) in self.0.iter().zip(levels.0) {
+            shared.store(level.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn load(&self) -> Levels {
+        Levels(std::array::from_fn(|band| {
+            f32::from_bits(self.0[band].load(Ordering::Relaxed))
         }))
     }
 }
@@ -42,7 +77,8 @@ pub struct Listener {
     _stream: Stream,
     device: DeviceId,
     failed: Arc<AtomicBool>,
-    levels: Arc<[AtomicU32; BANDS]>,
+    levels: Arc<SharedLevels>,
+    loudness: Arc<SharedLevels>,
 }
 
 impl Listener {
@@ -58,20 +94,21 @@ impl Listener {
         let config = device.default_output_config()?.config();
         let channels = usize::from(config.channels);
         let failed = Arc::new(AtomicBool::new(false));
-        let levels: Arc<[AtomicU32; BANDS]> = Arc::default();
+        let levels: Arc<SharedLevels> = Arc::default();
+        let loudness: Arc<SharedLevels> = Arc::default();
 
         let mut analyser = Analyser::new(config.sample_rate as f32);
         let stream = device.build_input_stream::<f32, _, _>(
             config,
             {
                 let levels = levels.clone();
+                let loudness = loudness.clone();
                 move |samples, _| {
                     for frame in samples.chunks_exact(channels) {
                         analyser.push(frame.iter().sum::<f32>() / channels as f32);
                     }
-                    for (shared, level) in levels.iter().zip(analyser.levels().0) {
-                        shared.store(level.to_bits(), Ordering::Relaxed);
-                    }
+                    levels.store(analyser.levels());
+                    loudness.store(analyser.loudness());
                 }
             },
             {
@@ -87,13 +124,15 @@ impl Listener {
             device: device.id()?,
             failed,
             levels,
+            loudness,
         })
     }
 
-    pub fn levels(&self) -> Levels {
-        Levels(std::array::from_fn(|band| {
-            f32::from_bits(self.levels[band].load(Ordering::Relaxed))
-        }))
+    pub fn sound(&self) -> Sound {
+        Sound {
+            levels: self.levels.load(),
+            loudness: self.loudness.load(),
+        }
     }
 
     /// True once the stream has failed or the user has switched output device.
@@ -110,6 +149,7 @@ const ATTACK_SECS: f32 = 0.35;
 const RELEASE_SECS: f32 = 0.7;
 const PEAK_SECS: f32 = 12.0;
 const QUIETEST_PEAK: f32 = 0.0005;
+const TILT_PER_OCTAVE: f32 = 0.4;
 
 /// Splits sound into bands and follows each one's loudness, slowly enough to look calm.
 struct Analyser {
@@ -152,6 +192,13 @@ impl Analyser {
             band.peak += (QUIETEST_PEAK - band.peak) * self.peak_release;
             band.peak = band.peak.max(band.envelope);
         }
+    }
+
+    // Most music loses energy towards the treble, so higher bands are boosted to match.
+    fn loudness(&self) -> Levels {
+        Levels(std::array::from_fn(|band| {
+            self.bands[band].envelope * (band as f32 / BANDS_PER_OCTAVE * TILT_PER_OCTAVE).exp2()
+        }))
     }
 
     // Mastered music sits near its peak, so a steep power spreads the levels out.
