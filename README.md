@@ -31,6 +31,8 @@ mote --sound
 
 **Morphing patterns:** eddies, river, chladni, mandala, harmonograph. These never stop evolving, and the balance of low and high pitches steers them. Bass brings out broad shapes and treble brings out fine ones.
 
+**Black hole:** a glowing disk whose light bends around the hole. Sound falls in from the rim, brightening it on the way.
+
 **Colours:** aurora, ocean, dusk, ember, forest, sakura, sand, moon
 
 ## Sound

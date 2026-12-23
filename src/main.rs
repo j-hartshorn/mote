@@ -1,3 +1,4 @@
+mod black_hole;
 mod canvas;
 mod field;
 mod history;

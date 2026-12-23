@@ -3,6 +3,7 @@ use std::f32::consts::{PI, TAU};
 use clap::ValueEnum;
 
 use crate::{
+    black_hole,
     field::{Memory, Particle, Space},
     history::History,
     morph::Morph,
@@ -46,6 +47,8 @@ pub enum Pattern {
     River,
     /// Sand gathering on the still lines of a vibrating plate
     Chladni,
+    /// A black hole, its glowing disk bent into view by gravity
+    BlackHole,
     /// Sand on a round plate, gathering into rosettes
     Mandala,
     /// A looping curve drawn by swinging pendulums
@@ -73,6 +76,7 @@ impl Pattern {
             Self::Eddies => 1.2,
             Self::River => 1.0,
             Self::Chladni => 0.5,
+            Self::BlackHole => 0.4,
             Self::Mandala => 0.5,
             Self::Harmonograph => 0.6,
         }
@@ -99,6 +103,7 @@ impl Pattern {
             Self::Eddies => 0.6,
             Self::River => 0.6,
             Self::Chladni => 3.0,
+            Self::BlackHole => 4.0,
             Self::Mandala => 3.0,
             Self::Harmonograph => 2.0,
         }
@@ -117,7 +122,7 @@ impl Pattern {
     pub fn draws_sound(self) -> bool {
         matches!(
             self,
-            Self::Waterfall | Self::Halo | Self::Ridges | Self::Reeds
+            Self::Waterfall | Self::Halo | Self::Ridges | Self::Reeds | Self::BlackHole
         )
     }
 
@@ -215,6 +220,10 @@ impl Pattern {
             }
             Self::Chladni => sand_drift(morph.to_still_line(x, y, space)),
             Self::Mandala => sand_drift(morph.to_still_rosette(x, y, space)),
+            Self::BlackHole => {
+                let (place, _) = black_hole::appearance(particle, space, history);
+                glide(particle, place)
+            }
             Self::Harmonograph => glide(particle, on_curve(particle, space, morph)),
         }
     }
@@ -241,6 +250,10 @@ impl Pattern {
                 pulse.max(0.0).powi(2)
             }
             Self::Ripples => ripples(x, y, space),
+            Self::BlackHole => {
+                let (place, light) = black_hole::appearance(particle, space, history);
+                light * arrival(particle, place)
+            }
             Self::Harmonograph => arrival(particle, on_curve(particle, space, morph)),
             Self::Helix => 0.6 + 0.4 * helix_angle(particle, time).cos(),
             Self::Borealis => {
@@ -422,6 +435,7 @@ mod tests {
                     | Pattern::Helix
                     | Pattern::Breathe
                     | Pattern::Chladni
+                    | Pattern::BlackHole
                     | Pattern::Mandala
                     | Pattern::Harmonograph
             ) {
