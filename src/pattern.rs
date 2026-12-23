@@ -99,6 +99,15 @@ impl Pattern {
         }
     }
 
+    /// The share of particles still seen when the music is at its quietest.
+    pub fn quietest_share(self) -> f32 {
+        match self {
+            _ if self.draws_sound() => 1.0,
+            Self::Chladni => 0.6,
+            _ => 0.35,
+        }
+    }
+
     /// Whether the pattern is itself a picture of the sound, coloured by loudness.
     pub fn draws_sound(self) -> bool {
         matches!(
@@ -118,7 +127,7 @@ impl Pattern {
             time,
         } = space;
         let (nx, ny) = space.centred(particle);
-        let Memory { history, morph } = memory;
+        let Memory { history, morph, .. } = memory;
         match self {
             Self::Flow => {
                 let (vx, vy) = current(x, y, space, 90.0);

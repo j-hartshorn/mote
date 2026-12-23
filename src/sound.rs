@@ -28,6 +28,15 @@ impl Levels {
         self.0[band] + (self.0[band + 1] - self.0[band]) * mix
     }
 
+    pub fn total(&self) -> f32 {
+        self.0.iter().map(|level| level * level).sum::<f32>().sqrt()
+    }
+
+    #[cfg(test)]
+    pub fn scaled(self, by: f32) -> Self {
+        Self(self.0.map(|level| level * by))
+    }
+
     fn idle(time: f32) -> Self {
         Self(std::array::from_fn(|band| {
             let band = band as f32;

@@ -35,7 +35,7 @@ mote --sound
 
 ## Sound
 
-With `--sound` or `s`, music makes the particles shimmer. The sound is split into 24 bands, and each particle glints when its own part of that range is playing. Sound never changes the speed. Without music, everything dims but keeps moving. Audio is analysed in memory, and never recorded or sent anywhere.
+With `--sound` or `s`, music makes the particles shimmer. The sound is split into 24 bands, and each particle glints when its own part of that range is playing. Quiet passages thin the particles out and loud ones fill the pane back up, compared with the last minute or so of music. Sound never changes the speed. Without music, everything dims but keeps moving. Audio is analysed in memory, and never recorded or sent anywhere.
 
 This needs macOS 14.6 or later. macOS asks permission on behalf of your terminal app the first time. If it's refused, mote only hears silence. You can change it in System Settings under Privacy & Security, Screen & System Audio Recording.
 

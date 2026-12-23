@@ -6,15 +6,18 @@ use crate::{
     morph::Morph,
     pattern::Pattern,
     sound::{Levels, Sound},
+    swell::Swell,
 };
 
 const FADE_SECS: f32 = 2.5;
+const RANK_FADE: f32 = 0.15;
 
 pub struct Particle {
     pub x: f32,
     pub y: f32,
     pub depth: f32,
     pub phase: f32,
+    rank: f32,
     age: f32,
     lifespan: f32,
 }
@@ -26,6 +29,7 @@ impl Particle {
             y: fastrand::f32() * space.height,
             depth: fastrand::f32(),
             phase: fastrand::f32() * TAU,
+            rank: fastrand::f32(),
             age: 0.0,
             lifespan: 12.0 + 18.0 * fastrand::f32(),
         }
@@ -34,6 +38,11 @@ impl Particle {
     fn fade(&self) -> f32 {
         let edge = self.age.min(self.lifespan - self.age);
         (edge / FADE_SECS).clamp(0.0, 1.0)
+    }
+
+    /// Fades out the highest ranked particles, so that about `share` of them can be seen.
+    fn presence(&self, share: f32) -> f32 {
+        ((share * (1.0 + RANK_FADE) - self.rank) / RANK_FADE).clamp(0.0, 1.0)
     }
 }
 
@@ -60,6 +69,7 @@ impl Space {
 pub struct Memory {
     pub history: History,
     pub morph: Morph,
+    swell: Swell,
 }
 
 /// Particles that persist across patterns, so switching pattern bends their paths
@@ -99,6 +109,11 @@ impl Field {
         let heard = sound.unwrap_or_else(|| Sound::idle(space.time));
         self.memory.history.record(dt, heard.levels);
         self.memory.morph.follow(dt, &heard.loudness);
+        self.memory
+            .swell
+            .follow(dt, sound.as_ref().map(|sound| &sound.loudness));
+        let quietest = pattern.quietest_share();
+        let share = quietest + (1.0 - quietest) * self.memory.swell.level();
 
         for particle in &mut self.particles {
             particle.age += dt;
@@ -116,7 +131,7 @@ impl Field {
                 let light = (0.5 + 0.5 * particle.depth) * shimmer * sparkle;
                 (light, tone(particle, space))
             };
-            let glow = particle.fade() * light;
+            let glow = particle.fade() * particle.presence(share) * light;
 
             let (dx, dy) = (vx * dt, vy * dt);
             let plots = dx.abs().max(dy.abs()).ceil().max(1.0);
@@ -185,6 +200,16 @@ mod tests {
         let positions =
             |field: &Field| -> Vec<_> { field.particles.iter().map(|p| (p.x, p.y)).collect() };
         assert_eq!(positions(&silent), positions(&listening));
+    }
+
+    #[test]
+    fn the_share_of_particles_seen_matches_what_was_asked_for() {
+        let field = run(Pattern::Ripples, 1.0, None);
+        for share in [0.35, 0.6, 1.0] {
+            let seen: f32 = field.particles.iter().map(|p| p.presence(share)).sum();
+            let seen = seen / field.particles.len() as f32;
+            assert!((seen - share).abs() < 0.06, "{seen} of {share}");
+        }
     }
 
     #[test]

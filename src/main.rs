@@ -6,6 +6,7 @@ mod morph;
 mod palette;
 mod pattern;
 mod sound;
+mod swell;
 
 use std::{
     io::stdout,
