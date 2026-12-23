@@ -36,6 +36,18 @@ impl Levels {
         base + (self.0[band + 1] - base) * mix
     }
 
+    #[inline(always)]
+    pub(crate) fn add_scaled(a: &Self, b: &Self, c: &Self, d: &Self, scale: f32) -> Self {
+        Self(std::array::from_fn(|i| {
+            (a.0[i] + b.0[i] + c.0[i] + d.0[i]) * scale
+        }))
+    }
+
+    #[inline(always)]
+    pub(crate) fn add3_scaled(a: &Self, b: &Self, c: &Self, scale: f32) -> Self {
+        Self(std::array::from_fn(|i| (a.0[i] + b.0[i] + c.0[i]) * scale))
+    }
+
     /// Spreads the bands across 0 to 1, lowest first, blending between neighbours.
     #[inline(always)]
     pub fn at(&self, position: f32) -> f32 {
