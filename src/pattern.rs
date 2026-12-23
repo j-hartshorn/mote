@@ -6,14 +6,14 @@ use std::mem::MaybeUninit;
 use clap::ValueEnum;
 
 #[cfg(target_arch = "aarch64")]
-use crate::field::{neon_cos, neon_sin};
+use crate::field::neon_cos_turns;
 use crate::{
     black_hole::{self, BlackHoleFrame},
     canvas::Canvas,
     fast_math,
     field::{
         Memory, Particle, ParticleSoA, Space, deposit_segment, sin_cos_x4_fast, sin_x4_fast,
-        step_lit_soa, step_sound_drawn_range, wrap,
+        step_lit_soa, step_sound_drawn_range, step_sound_drawn_soa, wrap, wrap_xy_x4_cold,
     },
     history::History,
     incense::{self, IncenseFrame},
@@ -481,7 +481,7 @@ fn step_orbit_soa(
                 nys[i] = ny;
                 rs[i] = r;
             }
-            let atan = atan2_x4_fast(nys, nxs);
+            let atan = fast_math::atan2_x4(nys, nxs);
             let angles = [
                 2.0 * atan[0] + 11.0 * rs[0] - t_arm,
                 2.0 * atan[1] + 11.0 * rs[1] - t_arm,
@@ -684,19 +684,21 @@ fn step_ripples_soa(
     canvas: &mut Canvas,
 ) {
     let current = CurrentFrame::new(space, 140.0, 0.6);
-    let ripples = RipplesFrame::new(space);
+    let mut ripples = RipplesFrame::empty();
+    ripples.fill(space);
     let unit = current.max_abs_vel() * dt <= 1.0;
 
     #[cfg(target_arch = "aarch64")]
     if sound.is_none() && share >= 1.0 && unit {
         const FADE_SECS: f32 = 2.5;
+        const INV_TAU: f32 = 1.0 / TAU;
         let n = particles.len();
         let chunks_end = n & !3;
         let width = space.width;
         let height = space.height;
-        let tone_kx = 2.0 / width;
-        let tone_ky = 3.0 / height;
-        let tone_t = space.time * 0.06;
+        let tone_kx_u = (2.0 / width) * INV_TAU;
+        let tone_ky_u = (3.0 / height) * INV_TAU;
+        let tone_t_u = (space.time * 0.06 * INV_TAU).fract() - 0.25;
 
         let mut idx = 0;
         while idx < chunks_end {
@@ -730,13 +732,17 @@ fn step_ripples_soa(
                 );
                 let v_glow = vmulq_f32(v_fade, v_light);
 
-                let v_sweep = vfmaq_f32(
-                    vfmaq_f32(vdupq_n_f32(tone_t), v_x, vdupq_n_f32(tone_kx)),
+                let v_sweep_u = vfmaq_f32(
+                    vfmaq_f32(vdupq_n_f32(tone_t_u), v_x, vdupq_n_f32(tone_kx_u)),
                     v_y,
-                    vdupq_n_f32(tone_ky),
+                    vdupq_n_f32(tone_ky_u),
                 );
                 let v_tone = vfmaq_f32(
-                    vfmaq_f32(vdupq_n_f32(0.5), vdupq_n_f32(0.35), neon_sin(v_sweep)),
+                    vfmaq_f32(
+                        vdupq_n_f32(0.5),
+                        vdupq_n_f32(0.35),
+                        neon_cos_turns(v_sweep_u),
+                    ),
                     vdupq_n_f32(0.3),
                     vsubq_f32(v_d, vdupq_n_f32(0.5)),
                 );
@@ -766,10 +772,7 @@ fn step_ripples_soa(
                     vst1q_f32(particles.x.as_mut_ptr().add(idx), v_nx);
                     vst1q_f32(particles.y.as_mut_ptr().add(idx), v_ny);
                 } else {
-                    for i in 0..4 {
-                        particles.x[idx + i] = wrap(nxs[i], width);
-                        particles.y[idx + i] = wrap(nys[i], height);
-                    }
+                    wrap_xy_x4_cold(particles, idx, nxs, nys, width, height);
                 }
             }
             idx += 4;
@@ -955,11 +958,16 @@ fn step_borealis_soa(
     #[cfg(target_arch = "aarch64")]
     if sound.is_none() && share >= 1.0 && unit {
         const FADE_SECS: f32 = 2.5;
+        const INV_TAU: f32 = 1.0 / TAU;
         let n = particles.len();
         let chunks_end = n & !3;
-        let tone_kx = 2.0 / width;
-        let tone_ky = 3.0 / height;
-        let tone_t = time * 0.06;
+        let t_vel_u = (t_vel * INV_TAU).fract() - 0.25;
+        let t_s1_u = (t_s1 * INV_TAU).fract() - 0.25;
+        let t_s2_u = (t_s2 * INV_TAU).fract() - 0.25;
+        let t_ray_u = (t_ray * INV_TAU).fract() - 0.25;
+        let tone_kx_u = (2.0 / width) * INV_TAU;
+        let tone_ky_u = (3.0 / height) * INV_TAU;
+        let tone_t_u = (time * 0.06 * INV_TAU).fract() - 0.25;
 
         let mut idx = 0;
         while idx < chunks_end {
@@ -983,7 +991,11 @@ fn step_borealis_soa(
                 let v_d = vld1q_f32(particles.depth.as_ptr().add(idx));
                 let v_ph = vld1q_f32(particles.phase.as_ptr().add(idx));
 
-                let v_vx = neon_sin(vaddq_f32(vdupq_n_f32(t_vel), v_ph));
+                let v_vx = neon_cos_turns(vfmaq_f32(
+                    vdupq_n_f32(t_vel_u),
+                    v_ph,
+                    vdupq_n_f32(INV_TAU),
+                ));
                 let v_vy = vfmsq_f32(vdupq_n_f32(-4.0), vdupq_n_f32(7.0), v_d);
                 let v_nx = vfmaq_f32(v_x, v_vx, v_dt);
                 let v_ny = vfmaq_f32(v_y, v_vy, v_dt);
@@ -993,10 +1005,16 @@ fn step_borealis_soa(
                     vcltq_f32(v_y, vdupq_n_f32(max_y)),
                 );
                 if vmaxvq_u32(in_band) != 0 {
-                    let v_s1 =
-                        neon_sin(vfmaq_f32(vdupq_n_f32(t_s1), v_x, vdupq_n_f32(0.035)));
-                    let v_s2 =
-                        neon_sin(vfmaq_f32(vdupq_n_f32(t_s2), v_x, vdupq_n_f32(0.08)));
+                    let v_s1 = neon_cos_turns(vfmaq_f32(
+                        vdupq_n_f32(t_s1_u),
+                        v_x,
+                        vdupq_n_f32(0.035 * INV_TAU),
+                    ));
+                    let v_s2 = neon_cos_turns(vfmaq_f32(
+                        vdupq_n_f32(t_s2_u),
+                        v_x,
+                        vdupq_n_f32(0.08 * INV_TAU),
+                    ));
                     let v_sway = vfmaq_f32(v_s1, vdupq_n_f32(0.5), v_s2);
                     let v_hem = vmulq_f32(
                         vdupq_n_f32(height),
@@ -1007,13 +1025,16 @@ fn step_borealis_soa(
                     let one = vdupq_n_f32(1.0);
                     let lit_mask = vandq_u32(vcgtq_f32(v_above, zero), vcltq_f32(v_above, one));
                     if vmaxvq_u32(lit_mask) != 0 {
-                        let v_ray_arg = vfmaq_f32(
-                            vfmaq_f32(vdupq_n_f32(t_ray), v_x, vdupq_n_f32(0.16)),
+                        let v_ray_u = vfmaq_f32(
+                            vfmaq_f32(vdupq_n_f32(t_ray_u), v_x, vdupq_n_f32(0.16 * INV_TAU)),
                             v_sway,
-                            vdupq_n_f32(2.0),
+                            vdupq_n_f32(2.0 * INV_TAU),
                         );
-                        let v_rays =
-                            vfmaq_f32(vdupq_n_f32(0.6), vdupq_n_f32(0.4), neon_sin(v_ray_arg));
+                        let v_rays = vfmaq_f32(
+                            vdupq_n_f32(0.6),
+                            vdupq_n_f32(0.4),
+                            neon_cos_turns(v_ray_u),
+                        );
                         let v_fade_ab = vmulq_f32(
                             vminq_f32(vmulq_f32(v_above, vdupq_n_f32(12.0)), one),
                             vsubq_f32(one, v_above),
@@ -1026,13 +1047,17 @@ fn step_borealis_soa(
                             vmulq_f32(v_fade, vfmaq_f32(vdupq_n_f32(0.5), vdupq_n_f32(0.5), v_d)),
                             v_sh,
                         );
-                        let v_sweep = vfmaq_f32(
-                            vfmaq_f32(vdupq_n_f32(tone_t), v_x, vdupq_n_f32(tone_kx)),
+                        let v_sweep_u = vfmaq_f32(
+                            vfmaq_f32(vdupq_n_f32(tone_t_u), v_x, vdupq_n_f32(tone_kx_u)),
                             v_y,
-                            vdupq_n_f32(tone_ky),
+                            vdupq_n_f32(tone_ky_u),
                         );
                         let v_tone = vfmaq_f32(
-                            vfmaq_f32(vdupq_n_f32(0.5), vdupq_n_f32(0.35), neon_sin(v_sweep)),
+                            vfmaq_f32(
+                                vdupq_n_f32(0.5),
+                                vdupq_n_f32(0.35),
+                                neon_cos_turns(v_sweep_u),
+                            ),
                             vdupq_n_f32(0.3),
                             vsubq_f32(v_d, vdupq_n_f32(0.5)),
                         );
@@ -1066,10 +1091,7 @@ fn step_borealis_soa(
                     let mut nys = [0.0f32; 4];
                     vst1q_f32(nxs.as_mut_ptr(), v_nx);
                     vst1q_f32(nys.as_mut_ptr(), v_ny);
-                    for i in 0..4 {
-                        particles.x[idx + i] = wrap(nxs[i], width);
-                        particles.y[idx + i] = wrap(nys[i], height);
-                    }
+                    wrap_xy_x4_cold(particles, idx, nxs, nys, width, height);
                 }
             }
             idx += 4;
@@ -1410,10 +1432,7 @@ fn step_ridges_soa(
                         vst1q_f32(particles.x.as_mut_ptr().add(idx), v_nx);
                         vst1q_f32(particles.y.as_mut_ptr().add(idx), v_ny);
                     } else {
-                        for i in 0..4 {
-                            particles.x[idx + i] = wrap(nxs[i], width);
-                            particles.y[idx + i] = wrap(nys[i], height);
-                        }
+                        wrap_xy_x4_cold(particles, idx, nxs, nys, width, height);
                     }
                 }
                 idx += 4;
@@ -1518,10 +1537,7 @@ fn step_ridges_soa(
                         vst1q_f32(particles.x.as_mut_ptr().add(idx), v_nx);
                         vst1q_f32(particles.y.as_mut_ptr().add(idx), v_ny);
                     } else {
-                        for i in 0..4 {
-                            particles.x[idx + i] = wrap(nxs[i], width);
-                            particles.y[idx + i] = wrap(nys[i], height);
-                        }
+                        wrap_xy_x4_cold(particles, idx, nxs, nys, width, height);
                     }
                 }
                 idx += 4;
@@ -1584,13 +1600,13 @@ fn step_eddies_soa(
         false,
         canvas,
         |xs, ys, ds, _| {
+            let (fx, fy) = frame.eval_x4(xs, ys);
             let mut vx = [0.0; 4];
             let mut vy = [0.0; 4];
             for i in 0..4 {
-                let (fx, fy) = frame.eval(xs[i], ys[i]);
                 let pace = 8.0 + 6.0 * ds[i];
-                vx[i] = fx * pace;
-                vy[i] = fy * pace;
+                vx[i] = fx[i] * pace;
+                vy[i] = fy[i] * pace;
             }
             (vx, vy, [1.0; 4])
         },
@@ -1622,13 +1638,14 @@ fn step_river_soa(
         false,
         canvas,
         |xs, ys, _, _| {
-            let mut vx = [0.0; 4];
-            let mut vy = [0.0; 4];
-            for i in 0..4 {
-                let (fx, fy) = frame.eval(xs[i], ys[i]);
-                vx[i] = fx * 8.0;
-                vy[i] = fy * 8.0 + 11.0;
-            }
+            let (fx, fy) = frame.eval_x4(xs, ys);
+            let vx = [fx[0] * 8.0, fx[1] * 8.0, fx[2] * 8.0, fx[3] * 8.0];
+            let vy = [
+                fy[0] * 8.0 + 11.0,
+                fy[1] * 8.0 + 11.0,
+                fy[2] * 8.0 + 11.0,
+                fy[3] * 8.0 + 11.0,
+            ];
             (vx, vy, [1.0; 4])
         },
         |x, y, _, _, _| {
@@ -1659,13 +1676,8 @@ fn step_chladni_soa(
         unit,
         canvas,
         |xs, ys, _, _| {
-            let mut vx = [0.0; 4];
-            let mut vy = [0.0; 4];
-            for i in 0..4 {
-                let (fx, fy) = sand_drift_fast(frame.to_still_line(xs[i], ys[i]));
-                vx[i] = fx;
-                vy[i] = fy;
-            }
+            let (dx, dy) = frame.to_still_line_x4(xs, ys);
+            let (vx, vy) = sand_drift_x4(dx, dy);
             (vx, vy, [1.0; 4])
         },
         |x, y, _, _, _| {
@@ -1696,13 +1708,8 @@ fn step_mandala_soa(
         unit,
         canvas,
         |xs, ys, _, _| {
-            let mut vx = [0.0; 4];
-            let mut vy = [0.0; 4];
-            for i in 0..4 {
-                let (fx, fy) = sand_drift_fast(frame.to_still_rosette(xs[i], ys[i]));
-                vx[i] = fx;
-                vy[i] = fy;
-            }
+            let (dx, dy) = frame.to_still_rosette_x4(xs, ys);
+            let (vx, vy) = sand_drift_x4(dx, dy);
             (vx, vy, [1.0; 4])
         },
         |x, y, _, _, _| {
@@ -1721,13 +1728,22 @@ fn step_black_hole_soa(
     canvas: &mut Canvas,
 ) {
     let frame = BlackHoleFrame::new(space);
-    step_sound_drawn_range(
+    let unit = 35.0 * dt <= 1.0;
+    step_sound_drawn_soa(
         particles,
-        0,
-        particles.len(),
         space,
         dt,
+        unit,
         canvas,
+        |xs, ys, ds, phs| {
+            let batch = [
+                particle_view(xs[0], ys[0], ds[0], phs[0]),
+                particle_view(xs[1], ys[1], ds[1], phs[1]),
+                particle_view(xs[2], ys[2], ds[2], phs[2]),
+                particle_view(xs[3], ys[3], ds[3], phs[3]),
+            ];
+            frame.evaluate_x4(&batch, history)
+        },
         |x, y, depth, phase, _| {
             let p = particle_view(x, y, depth, phase);
             frame.evaluate(&p, history)
@@ -1744,13 +1760,22 @@ fn step_incense_soa(
     canvas: &mut Canvas,
 ) {
     let frame = IncenseFrame::new(space);
-    step_sound_drawn_range(
+    let unit = 35.0 * dt <= 1.0;
+    step_sound_drawn_soa(
         particles,
-        0,
-        particles.len(),
         space,
         dt,
+        unit,
         canvas,
+        |xs, ys, ds, phs| {
+            let batch = [
+                particle_view(xs[0], ys[0], ds[0], phs[0]),
+                particle_view(xs[1], ys[1], ds[1], phs[1]),
+                particle_view(xs[2], ys[2], ds[2], phs[2]),
+                particle_view(xs[3], ys[3], ds[3], phs[3]),
+            ];
+            frame.evaluate_x4(&batch, history)
+        },
         |x, y, depth, phase, _| {
             let p = particle_view(x, y, depth, phase);
             frame.evaluate(&p, history)
@@ -1775,32 +1800,67 @@ fn step_harmonograph_soa(
     let h_47 = space.height * 0.47;
     let t_now = space.time * 0.03;
     let t_soon = (space.time + LOOK_AHEAD_SECS) * 0.03;
+    let unit = 35.0 * dt <= 1.0;
     step_lit_soa::<false, _, _>(
         particles,
         space,
         dt,
         share,
         sound,
-        false,
+        unit,
         canvas,
         |xs, ys, ds, phs| {
-            let mut vx = [0.0; 4];
-            let mut vy = [0.0; 4];
-            let mut shimmer = [0.0; 4];
-            for i in 0..4 {
-                let strand = (ds[i] * 6.0).floor();
-                let size = 1.0 - 0.05 * strand;
-                let sx = w_47 * size;
-                let sy = h_47 * size;
-                let (ax0, ay0) = frame.pendulums(phs[i] + t_now);
-                let (ax1, ay1) = frame.pendulums(phs[i] + t_soon);
-                let now = (half_w + sx * ax0, half_h + sy * ay0);
-                let soon = (half_w + sx * ax1, half_h + sy * ay1);
-                let (fx, fy) = glide_from_xy(xs[i], ys[i], now, soon);
-                vx[i] = fx;
-                vy[i] = fy;
-                shimmer[i] = arrival_fast_xy(xs[i], ys[i], now);
-            }
+            let (ax0, ay0) = frame.pendulums_x4([
+                phs[0] + t_now,
+                phs[1] + t_now,
+                phs[2] + t_now,
+                phs[3] + t_now,
+            ]);
+            let (ax1, ay1) = frame.pendulums_x4([
+                phs[0] + t_soon,
+                phs[1] + t_soon,
+                phs[2] + t_soon,
+                phs[3] + t_soon,
+            ]);
+            #[cfg(target_arch = "aarch64")]
+            let (now_x, now_y, soon_x, soon_y) = unsafe {
+                let v_d = vld1q_f32(ds.as_ptr());
+                let v_strand = vrndmq_f32(vmulq_f32(v_d, vdupq_n_f32(6.0)));
+                let v_size = vfmsq_f32(vdupq_n_f32(1.0), vdupq_n_f32(0.05), v_strand);
+                let v_sx = vmulq_f32(vdupq_n_f32(w_47), v_size);
+                let v_sy = vmulq_f32(vdupq_n_f32(h_47), v_size);
+                let v_hw = vdupq_n_f32(half_w);
+                let v_hh = vdupq_n_f32(half_h);
+                let mut nx = [0.0f32; 4];
+                let mut ny = [0.0f32; 4];
+                let mut sx = [0.0f32; 4];
+                let mut sy = [0.0f32; 4];
+                vst1q_f32(nx.as_mut_ptr(), vfmaq_f32(v_hw, v_sx, vld1q_f32(ax0.as_ptr())));
+                vst1q_f32(ny.as_mut_ptr(), vfmaq_f32(v_hh, v_sy, vld1q_f32(ay0.as_ptr())));
+                vst1q_f32(sx.as_mut_ptr(), vfmaq_f32(v_hw, v_sx, vld1q_f32(ax1.as_ptr())));
+                vst1q_f32(sy.as_mut_ptr(), vfmaq_f32(v_hh, v_sy, vld1q_f32(ay1.as_ptr())));
+                (nx, ny, sx, sy)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let (now_x, now_y, soon_x, soon_y) = {
+                let mut now_x = [0.0; 4];
+                let mut now_y = [0.0; 4];
+                let mut soon_x = [0.0; 4];
+                let mut soon_y = [0.0; 4];
+                for i in 0..4 {
+                    let strand = (ds[i] * 6.0).floor();
+                    let size = 1.0 - 0.05 * strand;
+                    let sx = w_47 * size;
+                    let sy = h_47 * size;
+                    now_x[i] = half_w + sx * ax0[i];
+                    now_y[i] = half_h + sy * ay0[i];
+                    soon_x[i] = half_w + sx * ax1[i];
+                    soon_y[i] = half_h + sy * ay1[i];
+                }
+                (now_x, now_y, soon_x, soon_y)
+            };
+            let (vx, vy) = glide_from_x4(xs, ys, now_x, now_y, soon_x, soon_y);
+            let shimmer = arrival_fast_x4(xs, ys, now_x, now_y);
             (vx, vy, shimmer)
         },
         |x, y, depth, phase, visible| {
@@ -1838,6 +1898,137 @@ fn sand_drift_fast((dx, dy): (f32, f32)) -> (f32, f32) {
 }
 
 #[inline(always)]
+fn sand_drift_x4(dx: [f32; 4], dy: [f32; 4]) -> ([f32; 4], [f32; 4]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON available on aarch64; 4-element arrays are valid for vld1q/vst1q.
+        unsafe {
+            let vdx = vld1q_f32(dx.as_ptr());
+            let vdy = vld1q_f32(dy.as_ptr());
+            let d2 = vfmaq_f32(vmulq_f32(vdx, vdx), vdy, vdy);
+            let seven = vdupq_n_f32(7.0);
+            let pace = vdivq_f32(seven, vaddq_f32(seven, vsqrtq_f32(d2)));
+            let mut vx = [0.0f32; 4];
+            let mut vy = [0.0f32; 4];
+            vst1q_f32(vx.as_mut_ptr(), vmulq_f32(vdx, pace));
+            vst1q_f32(vy.as_mut_ptr(), vmulq_f32(vdy, pace));
+            (vx, vy)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut vx = [0.0; 4];
+        let mut vy = [0.0; 4];
+        for i in 0..4 {
+            let (fx, fy) = sand_drift_fast((dx[i], dy[i]));
+            vx[i] = fx;
+            vy[i] = fy;
+        }
+        (vx, vy)
+    }
+}
+
+#[inline(always)]
+fn glide_from_x4(
+    x: [f32; 4],
+    y: [f32; 4],
+    now_x: [f32; 4],
+    now_y: [f32; 4],
+    soon_x: [f32; 4],
+    soon_y: [f32; 4],
+) -> ([f32; 4], [f32; 4]) {
+    const TOP_SPEED: f32 = 35.0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON available on aarch64; 4-element arrays are valid for vld1q/vst1q.
+        unsafe {
+            let vx_p = vld1q_f32(x.as_ptr());
+            let vy_p = vld1q_f32(y.as_ptr());
+            let vnx = vld1q_f32(now_x.as_ptr());
+            let vny = vld1q_f32(now_y.as_ptr());
+            let vsx = vld1q_f32(soon_x.as_ptr());
+            let vsy = vld1q_f32(soon_y.as_ptr());
+            let inv_la = vdupq_n_f32(INV_LOOK_AHEAD_SECS);
+            let four = vdupq_n_f32(4.0);
+            let vx = vfmaq_f32(vmulq_f32(vsubq_f32(vsx, vnx), inv_la), vsubq_f32(vnx, vx_p), four);
+            let vy = vfmaq_f32(vmulq_f32(vsubq_f32(vsy, vny), inv_la), vsubq_f32(vny, vy_p), four);
+            let s2 = vfmaq_f32(vmulq_f32(vx, vx), vy, vy);
+            let speed = vmaxq_f32(vsqrtq_f32(s2), vdupq_n_f32(0.01));
+            let pace = vminq_f32(vdivq_f32(vdupq_n_f32(TOP_SPEED), speed), vdupq_n_f32(1.0));
+            let mut ox = [0.0f32; 4];
+            let mut oy = [0.0f32; 4];
+            vst1q_f32(ox.as_mut_ptr(), vmulq_f32(vx, pace));
+            vst1q_f32(oy.as_mut_ptr(), vmulq_f32(vy, pace));
+            (ox, oy)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut ox = [0.0; 4];
+        let mut oy = [0.0; 4];
+        for i in 0..4 {
+            let (fx, fy) = glide_from_xy(x[i], y[i], (now_x[i], now_y[i]), (soon_x[i], soon_y[i]));
+            ox[i] = fx;
+            oy[i] = fy;
+        }
+        (ox, oy)
+    }
+}
+
+#[inline(always)]
+fn arrival_fast_x4(x: [f32; 4], y: [f32; 4], px: [f32; 4], py: [f32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON available on aarch64; 4-element arrays are valid for vld1q/vst1q.
+        unsafe {
+            let dx = vsubq_f32(vld1q_f32(px.as_ptr()), vld1q_f32(x.as_ptr()));
+            let dy = vsubq_f32(vld1q_f32(py.as_ptr()), vld1q_f32(y.as_ptr()));
+            let d2 = vfmaq_f32(vmulq_f32(dx, dx), dy, dy);
+            let four = vdupq_n_f32(4.0);
+            let far = vcgtq_f32(d2, four);
+            let one = vdupq_n_f32(1.0);
+            let val = if vmaxvq_u32(far) == 0 {
+                one
+            } else {
+                let dist = vsqrtq_f32(d2);
+                let arg = vmaxq_f32(
+                    vmulq_f32(vsubq_f32(vdupq_n_f32(2.0), dist), vdupq_n_f32(1.0 / 1.2)),
+                    vdupq_n_f32(-80.0),
+                );
+                vbslq_f32(far, neon_exp_neg(arg), one)
+            };
+            let mut out = [0.0f32; 4];
+            vst1q_f32(out.as_mut_ptr(), val);
+            out
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut d2 = [0.0f32; 4];
+        let mut any_far = false;
+        for i in 0..4 {
+            let dx = px[i] - x[i];
+            let dy = py[i] - y[i];
+            let v = dx * dx + dy * dy;
+            d2[i] = v;
+            if v > 4.0 {
+                any_far = true;
+            }
+        }
+        if !any_far {
+            return [1.0; 4];
+        }
+        let args = [
+            if d2[0] > 4.0 { -(d2[0].sqrt() - 2.0) * (1.0 / 1.2) } else { 0.0 },
+            if d2[1] > 4.0 { -(d2[1].sqrt() - 2.0) * (1.0 / 1.2) } else { 0.0 },
+            if d2[2] > 4.0 { -(d2[2].sqrt() - 2.0) * (1.0 / 1.2) } else { 0.0 },
+            if d2[3] > 4.0 { -(d2[3].sqrt() - 2.0) * (1.0 / 1.2) } else { 0.0 },
+        ];
+        fast_math::exp_x4(args)
+    }
+}
+
+#[inline(always)]
 fn glide_from_xy(x: f32, y: f32, now: (f32, f32), soon: (f32, f32)) -> (f32, f32) {
     const TOP_SPEED: f32 = 35.0;
     let vx = (soon.0 - now.0) * INV_LOOK_AHEAD_SECS + (now.0 - x) * 4.0;
@@ -1856,34 +2047,6 @@ fn arrival_fast_xy(x: f32, y: f32, place: (f32, f32)) -> f32 {
         1.0
     } else {
         fast_math::exp(-(d2.sqrt() - 2.0) * (1.0 / 1.2))
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn neon_atan2(y: float32x4_t, x: float32x4_t) -> float32x4_t {
-    unsafe {
-        let zero = vdupq_n_f32(0.0);
-        let ax = vabsq_f32(x);
-        let ay = vabsq_f32(y);
-        let mn = vminq_f32(ax, ay);
-        let mx = vmaxq_f32(ax, ay);
-        let mx_pos = vcgtq_f32(mx, zero);
-        let t = vbslq_f32(mx_pos, vdivq_f32(mn, mx), zero);
-        let s = vmulq_f32(t, t);
-
-        let p = vfmaq_f32(vdupq_n_f32(-2.002_674_7e-2), s, vdupq_n_f32(3.866_739e-3));
-        let p = vfmaq_f32(vdupq_n_f32(4.891_432e-2), s, p);
-        let p = vfmaq_f32(vdupq_n_f32(-8.009_682e-2), s, p);
-        let p = vfmaq_f32(vdupq_n_f32(1.086_575_9e-1), s, p);
-        let p = vfmaq_f32(vdupq_n_f32(-1.425_704_5e-1), s, p);
-        let p = vfmaq_f32(vdupq_n_f32(1.999_868_1e-1), s, p);
-        let p = vfmaq_f32(vdupq_n_f32(-3.333_332_2e-1), s, p);
-        let r = vfmaq_f32(t, vmulq_f32(t, s), p);
-
-        let r = vbslq_f32(vcgtq_f32(ay, ax), vsubq_f32(vdupq_n_f32(FRAC_PI_2), r), r);
-        let r = vbslq_f32(vcltq_f32(x, zero), vsubq_f32(vdupq_n_f32(PI), r), r);
-        vbslq_f32(vdupq_n_u32(0x8000_0000), y, r)
     }
 }
 
@@ -1911,30 +2074,6 @@ unsafe fn neon_atan2_pos_y(y: float32x4_t, x: float32x4_t) -> float32x4_t {
 
         let r = vbslq_f32(vcgtq_f32(y, ax), vsubq_f32(vdupq_n_f32(FRAC_PI_2), r), r);
         vbslq_f32(vcltq_f32(x, zero), vsubq_f32(vdupq_n_f32(PI), r), r)
-    }
-}
-
-#[inline(always)]
-fn atan2_x4_fast(y: [f32; 4], x: [f32; 4]) -> [f32; 4] {
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe {
-            let vy = vld1q_f32(y.as_ptr());
-            let vx = vld1q_f32(x.as_ptr());
-            let r = neon_atan2(vy, vx);
-            let mut out = [0.0f32; 4];
-            vst1q_f32(out.as_mut_ptr(), r);
-            out
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        [
-            fast_math::atan2(y[0], x[0]),
-            fast_math::atan2(y[1], x[1]),
-            fast_math::atan2(y[2], x[2]),
-            fast_math::atan2(y[3], x[3]),
-        ]
     }
 }
 
@@ -2232,10 +2371,7 @@ fn step_halo_soa(
                     vst1q_f32(particles.x.as_mut_ptr().add(idx), v_nx);
                     vst1q_f32(particles.y.as_mut_ptr().add(idx), v_ny);
                 } else {
-                    for i in 0..4 {
-                        particles.x[idx + i] = wrap(nxs[i], width);
-                        particles.y[idx + i] = wrap(nys[i], height);
-                    }
+                    wrap_xy_x4_cold(particles, idx, nxs, nys, width, height);
                 }
             }
             idx += 4;
@@ -2629,6 +2765,9 @@ fn step_reeds_soa(
 
 #[derive(Clone, Copy, Default)]
 struct CurrentWave {
+    kx: f32,
+    ky: f32,
+    phi_turns: f32,
     kx_tau: f32,
     ky_tau: f32,
     phi: f32,
@@ -2670,7 +2809,11 @@ impl CurrentFrame {
             let ay = -kx * coeff;
             sum_ax += ax.abs();
             sum_ay += ay.abs();
+            let phi_turns = (space.time * drift).fract();
             waves[count] = CurrentWave {
+                kx,
+                ky,
+                phi_turns,
                 kx_tau: kx * TAU,
                 ky_tau: ky * TAU,
                 phi: space.time * drift * TAU,
@@ -2704,7 +2847,7 @@ impl CurrentFrame {
         (fx, fy)
     }
 
-    /// Fully unrolled, zero-stack, zero-branch 4-wave NEON evaluation — all 4 waves pipeline!
+    /// Fully unrolled, zero-stack, zero-branch 4-wave NEON evaluation via 11-op `neon_cos_turns`.
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn eval_neon(&self, vx: float32x4_t, vy: float32x4_t) -> (float32x4_t, float32x4_t) {
@@ -2714,31 +2857,31 @@ impl CurrentFrame {
             let w2 = &self.waves[2];
             let w3 = &self.waves[3];
 
-            let a0 = vfmaq_f32(
-                vfmaq_f32(vdupq_n_f32(w0.phi), vx, vdupq_n_f32(w0.kx_tau)),
+            let u0 = vfmaq_f32(
+                vfmaq_f32(vdupq_n_f32(w0.phi_turns), vx, vdupq_n_f32(w0.kx)),
                 vy,
-                vdupq_n_f32(w0.ky_tau),
+                vdupq_n_f32(w0.ky),
             );
-            let a1 = vfmaq_f32(
-                vfmaq_f32(vdupq_n_f32(w1.phi), vx, vdupq_n_f32(w1.kx_tau)),
+            let u1 = vfmaq_f32(
+                vfmaq_f32(vdupq_n_f32(w1.phi_turns), vx, vdupq_n_f32(w1.kx)),
                 vy,
-                vdupq_n_f32(w1.ky_tau),
+                vdupq_n_f32(w1.ky),
             );
-            let a2 = vfmaq_f32(
-                vfmaq_f32(vdupq_n_f32(w2.phi), vx, vdupq_n_f32(w2.kx_tau)),
+            let u2 = vfmaq_f32(
+                vfmaq_f32(vdupq_n_f32(w2.phi_turns), vx, vdupq_n_f32(w2.kx)),
                 vy,
-                vdupq_n_f32(w2.ky_tau),
+                vdupq_n_f32(w2.ky),
             );
-            let a3 = vfmaq_f32(
-                vfmaq_f32(vdupq_n_f32(w3.phi), vx, vdupq_n_f32(w3.kx_tau)),
+            let u3 = vfmaq_f32(
+                vfmaq_f32(vdupq_n_f32(w3.phi_turns), vx, vdupq_n_f32(w3.kx)),
                 vy,
-                vdupq_n_f32(w3.ky_tau),
+                vdupq_n_f32(w3.ky),
             );
 
-            let c0 = neon_cos(a0);
-            let c1 = neon_cos(a1);
-            let c2 = neon_cos(a2);
-            let c3 = neon_cos(a3);
+            let c0 = neon_cos_turns(u0);
+            let c1 = neon_cos_turns(u1);
+            let c2 = neon_cos_turns(u2);
+            let c3 = neon_cos_turns(u3);
 
             let fx01 = vfmaq_f32(vmulq_f32(vdupq_n_f32(w0.ax), c0), vdupq_n_f32(w1.ax), c1);
             let fx23 = vfmaq_f32(vmulq_f32(vdupq_n_f32(w2.ax), c2), vdupq_n_f32(w3.ax), c3);
@@ -2782,8 +2925,8 @@ impl CurrentFrame {
     }
 }
 
-const RIPPLE_GRID_X: usize = 16;
-const RIPPLE_GRID_Y: usize = 16;
+const RIPPLE_GRID_X: usize = 32;
+const RIPPLE_GRID_Y: usize = 32;
 
 #[derive(Clone, Copy, Default)]
 struct RippleDrop {
@@ -2804,14 +2947,25 @@ struct RipplesFrame {
 }
 
 impl RipplesFrame {
-    fn new(space: Space) -> Self {
+    #[inline(always)]
+    fn empty() -> Self {
+        Self {
+            drops: [RippleDrop::default(); 12],
+            count: 0,
+            grid: [0u16; RIPPLE_GRID_X * RIPPLE_GRID_Y],
+            x_to_cell: 0.0,
+            y_to_cell: 0.0,
+        }
+    }
+
+    #[inline(never)]
+    fn fill(&mut self, space: Space) {
         const LIFE_SECS: f32 = 10.0;
         const RING_SPEED: f32 = 9.0;
         const DOTS_PER_DROP: f32 = 6000.0;
         const BAND: f32 = 15.0;
 
         let total = (space.width * space.height / DOTS_PER_DROP).clamp(2.0, 12.0) as usize;
-        let mut drops = [RippleDrop::default(); 12];
         let mut count = 0usize;
         let base_turns = space.time / LIFE_SECS;
         let inv_total = 1.0 / total as f32;
@@ -2829,7 +2983,7 @@ impl RipplesFrame {
             let radius = age * (LIFE_SECS * RING_SPEED);
             let r_min = (radius - BAND).max(0.0);
             let r_max = radius + BAND;
-            drops[count] = RippleDrop {
+            self.drops[count] = RippleDrop {
                 x,
                 y,
                 radius,
@@ -2840,12 +2994,11 @@ impl RipplesFrame {
             count += 1;
         }
 
-        let mut grid = [0u16; RIPPLE_GRID_X * RIPPLE_GRID_Y];
         let x_to_cell = RIPPLE_GRID_X as f32 / space.width;
         let y_to_cell = RIPPLE_GRID_Y as f32 / space.height;
         let cell_w = space.width / RIPPLE_GRID_X as f32;
         let cell_h = space.height / RIPPLE_GRID_Y as f32;
-        for (idx, drop) in drops[..count].iter().enumerate() {
+        for (idx, drop) in self.drops[..count].iter().enumerate() {
             let bit = 1u16 << idx;
             let r_max = drop.radius + BAND;
             let cy0 =
@@ -2878,26 +3031,22 @@ impl RipplesFrame {
                     let fx = (drop.x - x0).abs().max((drop.x - x1).abs());
                     let max_d2 = fx * fx + max_dy2;
                     if max_d2 >= drop.r_min_sq {
-                        grid[row_off + cx] |= bit;
+                        self.grid[row_off + cx] |= bit;
                     }
                 }
             }
         }
 
-        Self {
-            drops,
-            count,
-            grid,
-            x_to_cell,
-            y_to_cell,
-        }
+        self.count = count;
+        self.x_to_cell = x_to_cell;
+        self.y_to_cell = y_to_cell;
     }
 
     #[inline(always)]
     fn eval(&self, x: f32, y: f32) -> f32 {
         let cx = ((x * self.x_to_cell) as usize).min(RIPPLE_GRID_X - 1);
         let cy = ((y * self.y_to_cell) as usize).min(RIPPLE_GRID_Y - 1);
-        let mut mask = self.grid[(cy << 4) | cx];
+        let mut mask = self.grid[(cy << 5) | cx];
         if mask == 0 {
             return 0.05;
         }
@@ -2935,13 +3084,13 @@ impl RipplesFrame {
                 vmaxq_f32(vmulq_f32(vy, vdupq_n_f32(self.y_to_cell)), vdupq_n_f32(0.0)),
                 vdupq_n_f32((RIPPLE_GRID_Y - 1) as f32),
             ));
-            let v_cell = vorrq_u32(vshlq_n_u32::<4>(v_cy), v_cx);
+            let v_cell = vorrq_u32(vshlq_n_u32::<5>(v_cy), v_cx);
             let mut cells = [0u32; 4];
             vst1q_u32(cells.as_mut_ptr(), v_cell);
-            let mut mask = self.grid[cells[0] as usize & 255]
-                | self.grid[cells[1] as usize & 255]
-                | self.grid[cells[2] as usize & 255]
-                | self.grid[cells[3] as usize & 255];
+            let mut mask = self.grid[cells[0] as usize & 1023]
+                | self.grid[cells[1] as usize & 1023]
+                | self.grid[cells[2] as usize & 1023]
+                | self.grid[cells[3] as usize & 1023];
 
             let mut v_light = vdupq_n_f32(0.05);
             if mask == 0 {
@@ -2949,9 +3098,28 @@ impl RipplesFrame {
             }
             let v_neg_inv_16 = vdupq_n_f32(-0.0625);
             let v_min_arg = vdupq_n_f32(-20.0);
-            while mask != 0 {
-                let idx = mask.trailing_zeros() as usize;
+            while (mask & mask.wrapping_sub(1)) != 0 {
+                let idx0 = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
+                let idx1 = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let d0 = &self.drops[idx0];
+                let d1 = &self.drops[idx1];
+                let dx0 = vsubq_f32(vx, vdupq_n_f32(d0.x));
+                let dy0 = vsubq_f32(vy, vdupq_n_f32(d0.y));
+                let dx1 = vsubq_f32(vx, vdupq_n_f32(d1.x));
+                let dy1 = vsubq_f32(vy, vdupq_n_f32(d1.y));
+                let d2_0 = vfmaq_f32(vmulq_f32(dx0, dx0), dy0, dy0);
+                let d2_1 = vfmaq_f32(vmulq_f32(dx1, dx1), dy1, dy1);
+                let fr0 = vsubq_f32(vsqrtq_f32(d2_0), vdupq_n_f32(d0.radius));
+                let fr1 = vsubq_f32(vsqrtq_f32(d2_1), vdupq_n_f32(d1.radius));
+                let arg0 = vmaxq_f32(vmulq_f32(vmulq_f32(fr0, fr0), v_neg_inv_16), v_min_arg);
+                let arg1 = vmaxq_f32(vmulq_f32(vmulq_f32(fr1, fr1), v_neg_inv_16), v_min_arg);
+                v_light = vfmaq_f32(v_light, neon_exp_neg(arg0), vdupq_n_f32(d0.fade));
+                v_light = vfmaq_f32(v_light, neon_exp_neg(arg1), vdupq_n_f32(d1.fade));
+            }
+            if mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
                 let drop = &self.drops[idx];
                 let dx = vsubq_f32(vx, vdupq_n_f32(drop.x));
                 let dy = vsubq_f32(vy, vdupq_n_f32(drop.y));

@@ -1,4 +1,5 @@
 use std::f32::consts::TAU;
+use std::mem::MaybeUninit;
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
@@ -278,6 +279,12 @@ impl Field {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn wrap_rem_euclid(v: f32, limit: f32) -> f32 {
+    v.rem_euclid(limit)
+}
+
 #[inline(always)]
 pub(crate) fn wrap(v: f32, limit: f32) -> f32 {
     if v >= 0.0 && v < limit {
@@ -287,8 +294,45 @@ pub(crate) fn wrap(v: f32, limit: f32) -> f32 {
         if wrapped >= 0.0 && wrapped < limit {
             wrapped
         } else {
-            v.rem_euclid(limit)
+            wrap_rem_euclid(v, limit)
         }
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn wrap_xy_x4_cold(
+    ps: &mut ParticleSoA,
+    idx: usize,
+    nxs: [f32; 4],
+    nys: [f32; 4],
+    width: f32,
+    height: f32,
+) {
+    for i in 0..4 {
+        ps.x[idx + i] = wrap(nxs[i], width);
+        ps.y[idx + i] = wrap(nys[i], height);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn deposit_segment_multi(
+    canvas: &mut Canvas,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    max_d: f32,
+    glow: f32,
+    tone: f32,
+) {
+    let plots = max_d.ceil();
+    let count = plots as usize;
+    for plot in 1..=count {
+        let along = plot as f32 / plots;
+        canvas.deposit(x + dx * along, y + dy * along, glow, tone);
     }
 }
 
@@ -306,11 +350,147 @@ pub(crate) fn deposit_segment(
     if max_d <= 1.0 {
         canvas.deposit(x + dx, y + dy, glow, tone);
     } else {
-        let plots = max_d.ceil();
-        let count = plots as usize;
-        for plot in 1..=count {
-            let along = plot as f32 / plots;
-            canvas.deposit(x + dx * along, y + dy * along, glow, tone);
+        deposit_segment_multi(canvas, x, y, dx, dy, max_d, glow, tone);
+    }
+}
+
+const DEPOSIT_TILE: usize = 64;
+
+struct DepositTile {
+    x: MaybeUninit<[f32; DEPOSIT_TILE]>,
+    y: MaybeUninit<[f32; DEPOSIT_TILE]>,
+    dx: MaybeUninit<[f32; DEPOSIT_TILE]>,
+    dy: MaybeUninit<[f32; DEPOSIT_TILE]>,
+    nx: MaybeUninit<[f32; DEPOSIT_TILE]>,
+    ny: MaybeUninit<[f32; DEPOSIT_TILE]>,
+    glow: MaybeUninit<[f32; DEPOSIT_TILE]>,
+    tone: MaybeUninit<[f32; DEPOSIT_TILE]>,
+}
+
+impl DepositTile {
+    #[inline(always)]
+    fn uninit() -> Self {
+        Self {
+            x: MaybeUninit::uninit(),
+            y: MaybeUninit::uninit(),
+            dx: MaybeUninit::uninit(),
+            dy: MaybeUninit::uninit(),
+            nx: MaybeUninit::uninit(),
+            ny: MaybeUninit::uninit(),
+            glow: MaybeUninit::uninit(),
+            tone: MaybeUninit::uninit(),
+        }
+    }
+}
+
+#[inline(never)]
+fn flush_deposits_unit_full(
+    canvas: &mut Canvas,
+    nx: &[f32; DEPOSIT_TILE],
+    ny: &[f32; DEPOSIT_TILE],
+    glow: &[f32; DEPOSIT_TILE],
+    tone: &[f32; DEPOSIT_TILE],
+) {
+    for i in 0..DEPOSIT_TILE {
+        let g = glow[i];
+        if g > 0.0 {
+            canvas.deposit(nx[i], ny[i], g, tone[i]);
+        }
+    }
+}
+
+#[inline(never)]
+fn flush_deposits_unit_partial(
+    canvas: &mut Canvas,
+    nx: &[f32],
+    ny: &[f32],
+    glow: &[f32],
+    tone: &[f32],
+) {
+    let n = nx.len().min(ny.len()).min(glow.len()).min(tone.len());
+    for i in 0..n {
+        let g = glow[i];
+        if g > 0.0 {
+            canvas.deposit(nx[i], ny[i], g, tone[i]);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn flush_deposits_seg_full(
+    canvas: &mut Canvas,
+    x: &[f32; DEPOSIT_TILE],
+    y: &[f32; DEPOSIT_TILE],
+    dx: &[f32; DEPOSIT_TILE],
+    dy: &[f32; DEPOSIT_TILE],
+    nx: &[f32; DEPOSIT_TILE],
+    ny: &[f32; DEPOSIT_TILE],
+    glow: &[f32; DEPOSIT_TILE],
+    tone: &[f32; DEPOSIT_TILE],
+) {
+    for i in 0..DEPOSIT_TILE {
+        let g = glow[i];
+        if g > 0.0 {
+            let dxi = dx[i];
+            let dyi = dy[i];
+            let adx = dxi.abs();
+            let ady = dyi.abs();
+            if adx <= 1.0 && ady <= 1.0 {
+                canvas.deposit(nx[i], ny[i], g, tone[i]);
+            } else if adx <= 2.0 && ady <= 2.0 {
+                let xi = x[i];
+                let yi = y[i];
+                let ti = tone[i];
+                canvas.deposit(xi + dxi * 0.5, yi + dyi * 0.5, g, ti);
+                canvas.deposit(nx[i], ny[i], g, ti);
+            } else {
+                deposit_segment_multi(canvas, x[i], y[i], dxi, dyi, adx.max(ady), g, tone[i]);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn flush_deposits_seg_partial(
+    canvas: &mut Canvas,
+    x: &[f32],
+    y: &[f32],
+    dx: &[f32],
+    dy: &[f32],
+    nx: &[f32],
+    ny: &[f32],
+    glow: &[f32],
+    tone: &[f32],
+) {
+    let n = x
+        .len()
+        .min(y.len())
+        .min(dx.len())
+        .min(dy.len())
+        .min(nx.len())
+        .min(ny.len())
+        .min(glow.len())
+        .min(tone.len());
+    for i in 0..n {
+        let g = glow[i];
+        if g > 0.0 {
+            let dxi = dx[i];
+            let dyi = dy[i];
+            let adx = dxi.abs();
+            let ady = dyi.abs();
+            if adx <= 1.0 && ady <= 1.0 {
+                canvas.deposit(nx[i], ny[i], g, tone[i]);
+            } else if adx <= 2.0 && ady <= 2.0 {
+                let xi = x[i];
+                let yi = y[i];
+                let ti = tone[i];
+                canvas.deposit(xi + dxi * 0.5, yi + dyi * 0.5, g, ti);
+                canvas.deposit(nx[i], ny[i], g, ti);
+            } else {
+                deposit_segment_multi(canvas, x[i], y[i], dxi, dyi, adx.max(ady), g, tone[i]);
+            }
         }
     }
 }
@@ -322,7 +502,8 @@ pub(crate) fn sin_x4_fast(x: [f32; 4]) -> [f32; 4] {
         // SAFETY: NEON is always available on aarch64; array pointers are valid for 4 f32s.
         unsafe {
             let v = vld1q_f32(x.as_ptr());
-            let s = neon_sin(v);
+            let u = vfmaq_f32(vdupq_n_f32(-0.25), v, vdupq_n_f32(INV_TAU));
+            let s = neon_cos_turns(u);
             let mut out = [0.0f32; 4];
             vst1q_f32(out.as_mut_ptr(), s);
             out
@@ -336,126 +517,24 @@ pub(crate) fn sin_x4_fast(x: [f32; 4]) -> [f32; 4] {
 
 #[inline(always)]
 pub(crate) fn sin_cos_x4_fast(x: [f32; 4]) -> ([f32; 4], [f32; 4]) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is always available on aarch64; array pointers are valid for 4 f32s.
-        unsafe {
-            let v = vld1q_f32(x.as_ptr());
-            let (s, c) = neon_sin_cos(v);
-            let mut sout = [0.0f32; 4];
-            let mut cout = [0.0f32; 4];
-            vst1q_f32(sout.as_mut_ptr(), s);
-            vst1q_f32(cout.as_mut_ptr(), c);
-            (sout, cout)
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        fast_math::sin_cos_x4(x)
-    }
+    fast_math::sin_cos_x4(x)
 }
 
-#[cfg(target_arch = "aarch64")]
-const PI_2_P1: f32 = f32::from_bits(0x3fc9_0000);
-#[cfg(target_arch = "aarch64")]
-const PI_2_P2: f32 = f32::from_bits(0x39fd_0000);
-#[cfg(target_arch = "aarch64")]
-const PI_2_P3: f32 = f32::from_bits(0x35aa_0000);
-#[cfg(target_arch = "aarch64")]
-const PI_2_P4: f32 = f32::from_bits(0x3088_5a30);
-
-/// Genuine 4-wide aarch64 NEON `sin_cos`, bit-matched to `fast_math::sin_cos` (`< 2e-7` error).
+/// Ultra-fast 4-wide NEON `cos(TAU * u)` (`< 1.4e-7` max error) in 11 NEON ops (zero integer ops).
+/// Uses identity `cos(TAU * u) = sin(TAU * (0.25 - |u - round(u)|))` with Estrin degree-11 poly.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(crate) unsafe fn neon_sin_cos(x: float32x4_t) -> (float32x4_t, float32x4_t) {
+pub(crate) unsafe fn neon_cos_turns(u: float32x4_t) -> float32x4_t {
     unsafe {
-        let k = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(std::f32::consts::FRAC_2_PI)));
-        let q = vcvtq_s32_f32(k);
-        let r = vfmsq_f32(x, k, vdupq_n_f32(PI_2_P1));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P2));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P3));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P4));
-        let s = vmulq_f32(r, r);
-
-        let sin_p = vfmaq_f32(vdupq_n_f32(8.332_748e-3), s, vdupq_n_f32(-1.958_789e-4));
-        let sin_p = vfmaq_f32(vdupq_n_f32(-1.666_666_5e-1), s, sin_p);
-        let sin_r = vfmaq_f32(r, vmulq_f32(r, s), sin_p);
-
-        let cos_p = vfmaq_f32(vdupq_n_f32(-1.388_830_3e-3), s, vdupq_n_f32(2.454_794_2e-5));
-        let cos_p = vfmaq_f32(vdupq_n_f32(4.166_666_4e-2), s, cos_p);
-        let cos_p = vfmaq_f32(vdupq_n_f32(-0.5), s, cos_p);
-        let cos_r = vfmaq_f32(vdupq_n_f32(1.0), s, cos_p);
-
-        let swap = vtstq_s32(q, vdupq_n_s32(1));
-        let sin_base = vbslq_f32(swap, cos_r, sin_r);
-        let cos_base = vbslq_f32(swap, sin_r, cos_r);
-
-        let qu = vreinterpretq_u32_s32(q);
-        let two = vdupq_n_u32(2);
-        let sin_sign = vshlq_n_u32::<30>(vandq_u32(qu, two));
-        let cos_sign = vshlq_n_u32::<30>(vandq_u32(vaddq_u32(qu, vdupq_n_u32(1)), two));
-        (
-            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sin_base), sin_sign)),
-            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(cos_base), cos_sign)),
-        )
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) unsafe fn neon_sin(x: float32x4_t) -> float32x4_t {
-    unsafe {
-        let k = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(std::f32::consts::FRAC_2_PI)));
-        let q = vcvtq_s32_f32(k);
-        let r = vfmsq_f32(x, k, vdupq_n_f32(PI_2_P1));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P2));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P3));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P4));
-        let s = vmulq_f32(r, r);
-
-        let sin_p = vfmaq_f32(vdupq_n_f32(8.332_748e-3), s, vdupq_n_f32(-1.958_789e-4));
-        let sin_p = vfmaq_f32(vdupq_n_f32(-1.666_666_5e-1), s, sin_p);
-        let sin_r = vfmaq_f32(r, vmulq_f32(r, s), sin_p);
-
-        let cos_p = vfmaq_f32(vdupq_n_f32(-1.388_830_3e-3), s, vdupq_n_f32(2.454_794_2e-5));
-        let cos_p = vfmaq_f32(vdupq_n_f32(4.166_666_4e-2), s, cos_p);
-        let cos_p = vfmaq_f32(vdupq_n_f32(-0.5), s, cos_p);
-        let cos_r = vfmaq_f32(vdupq_n_f32(1.0), s, cos_p);
-
-        let swap = vtstq_s32(q, vdupq_n_s32(1));
-        let sin_base = vbslq_f32(swap, cos_r, sin_r);
-        let qu = vreinterpretq_u32_s32(q);
-        let sin_sign = vshlq_n_u32::<30>(vandq_u32(qu, vdupq_n_u32(2)));
-        vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sin_base), sin_sign))
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-pub(crate) unsafe fn neon_cos(x: float32x4_t) -> float32x4_t {
-    unsafe {
-        let k = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(std::f32::consts::FRAC_2_PI)));
-        let q = vcvtq_s32_f32(k);
-        let r = vfmsq_f32(x, k, vdupq_n_f32(PI_2_P1));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P2));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P3));
-        let r = vfmsq_f32(r, k, vdupq_n_f32(PI_2_P4));
-        let s = vmulq_f32(r, r);
-
-        let sin_p = vfmaq_f32(vdupq_n_f32(8.332_748e-3), s, vdupq_n_f32(-1.958_789e-4));
-        let sin_p = vfmaq_f32(vdupq_n_f32(-1.666_666_5e-1), s, sin_p);
-        let sin_r = vfmaq_f32(r, vmulq_f32(r, s), sin_p);
-
-        let cos_p = vfmaq_f32(vdupq_n_f32(-1.388_830_3e-3), s, vdupq_n_f32(2.454_794_2e-5));
-        let cos_p = vfmaq_f32(vdupq_n_f32(4.166_666_4e-2), s, cos_p);
-        let cos_p = vfmaq_f32(vdupq_n_f32(-0.5), s, cos_p);
-        let cos_r = vfmaq_f32(vdupq_n_f32(1.0), s, cos_p);
-
-        let swap = vtstq_s32(q, vdupq_n_s32(1));
-        let cos_base = vbslq_f32(swap, sin_r, cos_r);
-        let qu = vreinterpretq_u32_s32(q);
-        let cos_sign = vshlq_n_u32::<30>(vandq_u32(vaddq_u32(qu, vdupq_n_u32(1)), vdupq_n_u32(2)));
-        vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(cos_base), cos_sign))
+        let f = vsubq_f32(u, vrndnq_f32(u));
+        let d = vsubq_f32(vdupq_n_f32(0.25), vabsq_f32(f));
+        let s = vmulq_f32(d, d);
+        let s2 = vmulq_f32(s, s);
+        let p0 = vfmaq_f32(vdupq_n_f32(6.283_185_5), s, vdupq_n_f32(-41.341_7));
+        let p1 = vfmaq_f32(vdupq_n_f32(81.605_25), s, vdupq_n_f32(-76.705_86));
+        let p2 = vfmaq_f32(vdupq_n_f32(42.058_693), s, vdupq_n_f32(-15.094_643));
+        let poly = vfmaq_f32(p0, s2, vfmaq_f32(p1, s2, p2));
+        vmulq_f32(d, poly)
     }
 }
 
@@ -507,7 +586,6 @@ pub(crate) fn step_sound_drawn_range<F>(
 }
 
 /// 4-wide SoA particle loop for `draws_sound()` patterns (`unit_step` skips `plots` check).
-#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn step_sound_drawn_soa<F4, F1>(
     ps: &mut ParticleSoA,
@@ -521,10 +599,29 @@ pub(crate) fn step_sound_drawn_soa<F4, F1>(
     F4: FnMut([f32; 4], [f32; 4], [f32; 4], [f32; 4]) -> ([f32; 4], [f32; 4], [f32; 4]),
     F1: FnMut(f32, f32, f32, f32, bool) -> (f32, f32, f32),
 {
-    let n = ps.len();
+    let n = ps
+        .x
+        .len()
+        .min(ps.y.len())
+        .min(ps.depth.len())
+        .min(ps.phase.len())
+        .min(ps.age.len())
+        .min(ps.lifespan.len());
     let chunks_end = n & !3;
     let width = space.width;
     let height = space.height;
+
+    let mut tile = DepositTile::uninit();
+    let p_x = tile.x.as_mut_ptr() as *mut f32;
+    let p_y = tile.y.as_mut_ptr() as *mut f32;
+    let p_dx = tile.dx.as_mut_ptr() as *mut f32;
+    let p_dy = tile.dy.as_mut_ptr() as *mut f32;
+    let p_nx = tile.nx.as_mut_ptr() as *mut f32;
+    let p_ny = tile.ny.as_mut_ptr() as *mut f32;
+    let p_glow = tile.glow.as_mut_ptr() as *mut f32;
+    let p_tone = tile.tone.as_mut_ptr() as *mut f32;
+    let mut k = 0usize;
+    let mut any_multi = false;
 
     let mut idx = 0;
     while idx < chunks_end {
@@ -541,25 +638,48 @@ pub(crate) fn step_sound_drawn_soa<F4, F1>(
             || ps.age[idx + 3] + dt >= ps.lifespan[idx + 3];
 
         if any_respawn {
+            if k > 0 {
+                // SAFETY: slots `0..k` of `nx, ny, glow, tone` (and `x, y, dx, dy` if `!unit_step`) are initialized.
+                unsafe {
+                    if unit_step || !any_multi {
+                        flush_deposits_unit_partial(
+                            canvas,
+                            std::slice::from_raw_parts(p_nx, k),
+                            std::slice::from_raw_parts(p_ny, k),
+                            std::slice::from_raw_parts(p_glow, k),
+                            std::slice::from_raw_parts(p_tone, k),
+                        );
+                    } else {
+                        flush_deposits_seg_partial(
+                            canvas,
+                            std::slice::from_raw_parts(p_x, k),
+                            std::slice::from_raw_parts(p_y, k),
+                            std::slice::from_raw_parts(p_dx, k),
+                            std::slice::from_raw_parts(p_dy, k),
+                            std::slice::from_raw_parts(p_nx, k),
+                            std::slice::from_raw_parts(p_ny, k),
+                            std::slice::from_raw_parts(p_glow, k),
+                            std::slice::from_raw_parts(p_tone, k),
+                        );
+                    }
+                }
+                k = 0;
+                any_multi = false;
+            }
             step_sound_drawn_range(ps, idx, idx + 4, space, dt, canvas, &mut eval_scalar);
             idx += 4;
             continue;
         }
 
-        let xs = [ps.x[idx], ps.x[idx + 1], ps.x[idx + 2], ps.x[idx + 3]];
-        let ys = [ps.y[idx], ps.y[idx + 1], ps.y[idx + 2], ps.y[idx + 3]];
-        let ds = [
-            ps.depth[idx],
-            ps.depth[idx + 1],
-            ps.depth[idx + 2],
-            ps.depth[idx + 3],
-        ];
-        let phs = [
-            ps.phase[idx],
-            ps.phase[idx + 1],
-            ps.phase[idx + 2],
-            ps.phase[idx + 3],
-        ];
+        // SAFETY: `idx + 4 <= chunks_end <= n`, and all SoA slices have length >= n.
+        let (xs, ys, ds, phs) = unsafe {
+            (
+                *(ps.x.as_ptr().add(idx) as *const [f32; 4]),
+                *(ps.y.as_ptr().add(idx) as *const [f32; 4]),
+                *(ps.depth.as_ptr().add(idx) as *const [f32; 4]),
+                *(ps.phase.as_ptr().add(idx) as *const [f32; 4]),
+            )
+        };
 
         let (vx, vy, shimmer) = eval_x4(xs, ys, ds, phs);
 
@@ -574,35 +694,28 @@ pub(crate) fn step_sound_drawn_soa<F4, F1>(
             let v_sh = vld1q_f32(shimmer.as_ptr());
             let v_glow = vmulq_f32(fade, v_sh);
 
-            let v_vx = vld1q_f32(vx.as_ptr());
-            let v_vy = vld1q_f32(vy.as_ptr());
-            let v_dx = vmulq_f32(v_vx, v_dt);
-            let v_dy = vmulq_f32(v_vy, v_dt);
-            let v_nx = vaddq_f32(vld1q_f32(xs.as_ptr()), v_dx);
-            let v_ny = vaddq_f32(vld1q_f32(ys.as_ptr()), v_dy);
+            let v_x = vld1q_f32(xs.as_ptr());
+            let v_y = vld1q_f32(ys.as_ptr());
+            let v_dx = vmulq_f32(vld1q_f32(vx.as_ptr()), v_dt);
+            let v_dy = vmulq_f32(vld1q_f32(vy.as_ptr()), v_dt);
+            let v_nx = vaddq_f32(v_x, v_dx);
+            let v_ny = vaddq_f32(v_y, v_dy);
 
-            let mut glows = [0.0f32; 4];
-            let mut nxs = [0.0f32; 4];
-            let mut nys = [0.0f32; 4];
-            vst1q_f32(glows.as_mut_ptr(), v_glow);
-            vst1q_f32(nxs.as_mut_ptr(), v_nx);
-            vst1q_f32(nys.as_mut_ptr(), v_ny);
-
-            if unit_step {
-                for i in 0..4 {
-                    if glows[i] > 0.0 {
-                        canvas.deposit(nxs[i], nys[i], glows[i], shimmer[i]);
-                    }
-                }
-            } else {
-                let mut dxs = [0.0f32; 4];
-                let mut dys = [0.0f32; 4];
-                vst1q_f32(dxs.as_mut_ptr(), v_dx);
-                vst1q_f32(dys.as_mut_ptr(), v_dy);
-                for i in 0..4 {
-                    if glows[i] > 0.0 {
-                        deposit_segment(canvas, xs[i], ys[i], dxs[i], dys[i], glows[i], shimmer[i]);
-                    }
+            vst1q_f32(p_nx.add(k), v_nx);
+            vst1q_f32(p_ny.add(k), v_ny);
+            vst1q_f32(p_glow.add(k), v_glow);
+            vst1q_f32(p_tone.add(k), v_sh);
+            if !unit_step {
+                vst1q_f32(p_x.add(k), v_x);
+                vst1q_f32(p_y.add(k), v_y);
+                vst1q_f32(p_dx.add(k), v_dx);
+                vst1q_f32(p_dy.add(k), v_dy);
+                if vmaxvq_u32(vcgtq_f32(
+                    vmaxq_f32(vabsq_f32(v_dx), vabsq_f32(v_dy)),
+                    vdupq_n_f32(1.0),
+                )) != 0
+                {
+                    any_multi = true;
                 }
             }
 
@@ -613,15 +726,14 @@ pub(crate) fn step_sound_drawn_soa<F4, F1>(
                 vst1q_f32(ps.x.as_mut_ptr().add(idx), v_nx);
                 vst1q_f32(ps.y.as_mut_ptr().add(idx), v_ny);
             } else {
-                for i in 0..4 {
-                    ps.x[idx + i] = wrap(nxs[i], width);
-                    ps.y[idx + i] = wrap(nys[i], height);
-                }
+                let nxs = *(p_nx.add(k) as *const [f32; 4]);
+                let nys = *(p_ny.add(k) as *const [f32; 4]);
+                wrap_xy_x4_cold(ps, idx, nxs, nys, width, height);
             }
         }
 
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
             for i in 0..4 {
                 let age = ps.age[idx + i] + dt;
                 ps.age[idx + i] = age;
@@ -633,20 +745,84 @@ pub(crate) fn step_sound_drawn_soa<F4, F1>(
                 };
                 let dx = vx[i] * dt;
                 let dy = vy[i] * dt;
-                let glow = fade * shimmer[i];
-                if glow > 0.0 {
-                    if unit_step {
-                        canvas.deposit(xs[i] + dx, ys[i] + dy, glow, shimmer[i]);
-                    } else {
-                        deposit_segment(canvas, xs[i], ys[i], dx, dy, glow, shimmer[i]);
+                let nx = xs[i] + dx;
+                let ny = ys[i] + dy;
+                *p_nx.add(k + i) = nx;
+                *p_ny.add(k + i) = ny;
+                *p_glow.add(k + i) = fade * shimmer[i];
+                *p_tone.add(k + i) = shimmer[i];
+                if !unit_step {
+                    *p_x.add(k + i) = xs[i];
+                    *p_y.add(k + i) = ys[i];
+                    *p_dx.add(k + i) = dx;
+                    *p_dy.add(k + i) = dy;
+                    if dx.abs().max(dy.abs()) > 1.0 {
+                        any_multi = true;
                     }
                 }
-                ps.x[idx + i] = wrap(xs[i] + dx, width);
-                ps.y[idx + i] = wrap(ys[i] + dy, height);
+                ps.x[idx + i] = wrap(nx, width);
+                ps.y[idx + i] = wrap(ny, height);
             }
         }
 
+        k += 4;
+        if k == DEPOSIT_TILE {
+            // SAFETY: all `DEPOSIT_TILE` slots of active fields were initialized.
+            unsafe {
+                if unit_step || !any_multi {
+                    flush_deposits_unit_full(
+                        canvas,
+                        tile.nx.assume_init_ref(),
+                        tile.ny.assume_init_ref(),
+                        tile.glow.assume_init_ref(),
+                        tile.tone.assume_init_ref(),
+                    );
+                } else {
+                    flush_deposits_seg_full(
+                        canvas,
+                        tile.x.assume_init_ref(),
+                        tile.y.assume_init_ref(),
+                        tile.dx.assume_init_ref(),
+                        tile.dy.assume_init_ref(),
+                        tile.nx.assume_init_ref(),
+                        tile.ny.assume_init_ref(),
+                        tile.glow.assume_init_ref(),
+                        tile.tone.assume_init_ref(),
+                    );
+                }
+            }
+            k = 0;
+            any_multi = false;
+        }
+
         idx += 4;
+    }
+
+    if k > 0 {
+        // SAFETY: slots `0..k` of active fields were initialized.
+        unsafe {
+            if unit_step || !any_multi {
+                flush_deposits_unit_partial(
+                    canvas,
+                    std::slice::from_raw_parts(p_nx, k),
+                    std::slice::from_raw_parts(p_ny, k),
+                    std::slice::from_raw_parts(p_glow, k),
+                    std::slice::from_raw_parts(p_tone, k),
+                );
+            } else {
+                flush_deposits_seg_partial(
+                    canvas,
+                    std::slice::from_raw_parts(p_x, k),
+                    std::slice::from_raw_parts(p_y, k),
+                    std::slice::from_raw_parts(p_dx, k),
+                    std::slice::from_raw_parts(p_dy, k),
+                    std::slice::from_raw_parts(p_nx, k),
+                    std::slice::from_raw_parts(p_ny, k),
+                    std::slice::from_raw_parts(p_glow, k),
+                    std::slice::from_raw_parts(p_tone, k),
+                );
+            }
+        }
     }
 
     if chunks_end < n {
@@ -764,7 +940,15 @@ fn step_lit_soa_inner<
     F4: FnMut([f32; 4], [f32; 4], [f32; 4], [f32; 4]) -> ([f32; 4], [f32; 4], [f32; 4]),
     F1: FnMut(f32, f32, f32, f32, bool) -> (f32, f32, f32),
 {
-    let n = ps.len();
+    let n = ps
+        .x
+        .len()
+        .min(ps.y.len())
+        .min(ps.depth.len())
+        .min(ps.phase.len())
+        .min(ps.rank.len())
+        .min(ps.age.len())
+        .min(ps.lifespan.len());
     let chunks_end = n & !3;
     let width = space.width;
     let height = space.height;
@@ -773,6 +957,24 @@ fn step_lit_soa_inner<
     let tone_kx = 2.0 / width;
     let tone_ky = 3.0 / height;
     let tone_t = time * 0.06;
+    #[cfg(target_arch = "aarch64")]
+    let tone_kx_u = tone_kx * INV_TAU;
+    #[cfg(target_arch = "aarch64")]
+    let tone_ky_u = tone_ky * INV_TAU;
+    #[cfg(target_arch = "aarch64")]
+    let tone_t_u = (tone_t * INV_TAU).fract() - 0.25;
+
+    let mut tile = DepositTile::uninit();
+    let p_x = tile.x.as_mut_ptr() as *mut f32;
+    let p_y = tile.y.as_mut_ptr() as *mut f32;
+    let p_dx = tile.dx.as_mut_ptr() as *mut f32;
+    let p_dy = tile.dy.as_mut_ptr() as *mut f32;
+    let p_nx = tile.nx.as_mut_ptr() as *mut f32;
+    let p_ny = tile.ny.as_mut_ptr() as *mut f32;
+    let p_glow = tile.glow.as_mut_ptr() as *mut f32;
+    let p_tone = tile.tone.as_mut_ptr() as *mut f32;
+    let mut k = 0usize;
+    let mut any_multi = false;
 
     let mut idx = 0;
     while idx < chunks_end {
@@ -789,6 +991,34 @@ fn step_lit_soa_inner<
             || ps.age[idx + 3] + dt >= ps.lifespan[idx + 3];
 
         if any_respawn {
+            if k > 0 {
+                // SAFETY: slots `0..k` of active fields were initialized.
+                unsafe {
+                    if unit_step || !any_multi {
+                        flush_deposits_unit_partial(
+                            canvas,
+                            std::slice::from_raw_parts(p_nx, k),
+                            std::slice::from_raw_parts(p_ny, k),
+                            std::slice::from_raw_parts(p_glow, k),
+                            std::slice::from_raw_parts(p_tone, k),
+                        );
+                    } else {
+                        flush_deposits_seg_partial(
+                            canvas,
+                            std::slice::from_raw_parts(p_x, k),
+                            std::slice::from_raw_parts(p_y, k),
+                            std::slice::from_raw_parts(p_dx, k),
+                            std::slice::from_raw_parts(p_dy, k),
+                            std::slice::from_raw_parts(p_nx, k),
+                            std::slice::from_raw_parts(p_ny, k),
+                            std::slice::from_raw_parts(p_glow, k),
+                            std::slice::from_raw_parts(p_tone, k),
+                        );
+                    }
+                }
+                k = 0;
+                any_multi = false;
+            }
             step_lit_range::<CONST_SHIMMER, HAS_SOUND, HAS_PRESENCE, _>(
                 ps,
                 idx,
@@ -804,41 +1034,17 @@ fn step_lit_soa_inner<
             continue;
         }
 
-        let xs = [ps.x[idx], ps.x[idx + 1], ps.x[idx + 2], ps.x[idx + 3]];
-        let ys = [ps.y[idx], ps.y[idx + 1], ps.y[idx + 2], ps.y[idx + 3]];
-        let ds = [
-            ps.depth[idx],
-            ps.depth[idx + 1],
-            ps.depth[idx + 2],
-            ps.depth[idx + 3],
-        ];
-        let phs = [
-            ps.phase[idx],
-            ps.phase[idx + 1],
-            ps.phase[idx + 2],
-            ps.phase[idx + 3],
-        ];
+        // SAFETY: `idx + 4 <= chunks_end <= n`, and all SoA slices have length >= n.
+        let (xs, ys, ds, phs) = unsafe {
+            (
+                *(ps.x.as_ptr().add(idx) as *const [f32; 4]),
+                *(ps.y.as_ptr().add(idx) as *const [f32; 4]),
+                *(ps.depth.as_ptr().add(idx) as *const [f32; 4]),
+                *(ps.phase.as_ptr().add(idx) as *const [f32; 4]),
+            )
+        };
 
         let (vx, vy, shimmer) = eval_x4(xs, ys, ds, phs);
-
-        let sweeps = [
-            xs[0] * tone_kx + ys[0] * tone_ky + tone_t,
-            xs[1] * tone_kx + ys[1] * tone_ky + tone_t,
-            xs[2] * tone_kx + ys[2] * tone_ky + tone_t,
-            xs[3] * tone_kx + ys[3] * tone_ky + tone_t,
-        ];
-        let tone_sins = sin_x4_fast(sweeps);
-
-        let glint_sins = if HAS_SOUND {
-            sin_x4_fast([
-                time * (1.0 + 2.0 * ds[0]) + phs[0],
-                time * (1.0 + 2.0 * ds[1]) + phs[1],
-                time * (1.0 + 2.0 * ds[2]) + phs[2],
-                time * (1.0 + 2.0 * ds[3]) + phs[3],
-            ])
-        } else {
-            [0.0; 4]
-        };
 
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -854,10 +1060,26 @@ fn step_lit_soa_inner<
                 v_light = vmulq_f32(v_light, vld1q_f32(shimmer.as_ptr()));
             }
             if HAS_SOUND {
+                let v_ph = vld1q_f32(phs.as_ptr());
+                let v_glint_u = vfmaq_f32(
+                    vdupq_n_f32(-0.25),
+                    vfmaq_f32(
+                        v_ph,
+                        vdupq_n_f32(time),
+                        vfmaq_f32(vdupq_n_f32(1.0), vdupq_n_f32(2.0), v_depth),
+                    ),
+                    vdupq_n_f32(INV_TAU),
+                );
+                let v_glint = vfmaq_f32(
+                    vdupq_n_f32(0.7),
+                    vdupq_n_f32(0.3),
+                    neon_cos_turns(v_glint_u),
+                );
+                let mut glints = [0.0f32; 4];
+                vst1q_f32(glints.as_mut_ptr(), v_glint);
                 let mut sparkles = [0.0f32; 4];
                 for i in 0..4 {
-                    let glint = 0.7 + 0.3 * glint_sins[i];
-                    sparkles[i] = 0.3 + 0.7 * levels.at(phs[i] * INV_TAU) * glint;
+                    sparkles[i] = 0.3 + 0.7 * levels.at(phs[i] * INV_TAU) * glints[i];
                 }
                 v_light = vmulq_f32(v_light, vld1q_f32(sparkles.as_ptr()));
             }
@@ -872,11 +1094,19 @@ fn step_lit_soa_inner<
                 vdupq_n_f32(1.0)
             };
             let v_glow = vmulq_f32(vmulq_f32(v_fade, v_presence), v_light);
+
+            let v_x = vld1q_f32(xs.as_ptr());
+            let v_y = vld1q_f32(ys.as_ptr());
+            let v_sweep_u = vfmaq_f32(
+                vfmaq_f32(vdupq_n_f32(tone_t_u), v_x, vdupq_n_f32(tone_kx_u)),
+                v_y,
+                vdupq_n_f32(tone_ky_u),
+            );
             let v_tone = vfmaq_f32(
                 vfmaq_f32(
                     vdupq_n_f32(0.5),
                     vdupq_n_f32(0.35),
-                    vld1q_f32(tone_sins.as_ptr()),
+                    neon_cos_turns(v_sweep_u),
                 ),
                 vdupq_n_f32(0.3),
                 vsubq_f32(v_depth, vdupq_n_f32(0.5)),
@@ -884,33 +1114,24 @@ fn step_lit_soa_inner<
 
             let v_dx = vmulq_f32(vld1q_f32(vx.as_ptr()), v_dt);
             let v_dy = vmulq_f32(vld1q_f32(vy.as_ptr()), v_dt);
-            let v_nx = vaddq_f32(vld1q_f32(xs.as_ptr()), v_dx);
-            let v_ny = vaddq_f32(vld1q_f32(ys.as_ptr()), v_dy);
+            let v_nx = vaddq_f32(v_x, v_dx);
+            let v_ny = vaddq_f32(v_y, v_dy);
 
-            let mut glows = [0.0f32; 4];
-            let mut tones = [0.0f32; 4];
-            let mut nxs = [0.0f32; 4];
-            let mut nys = [0.0f32; 4];
-            vst1q_f32(glows.as_mut_ptr(), v_glow);
-            vst1q_f32(tones.as_mut_ptr(), v_tone);
-            vst1q_f32(nxs.as_mut_ptr(), v_nx);
-            vst1q_f32(nys.as_mut_ptr(), v_ny);
-
-            if unit_step {
-                for i in 0..4 {
-                    if glows[i] > 0.0 {
-                        canvas.deposit(nxs[i], nys[i], glows[i], tones[i]);
-                    }
-                }
-            } else {
-                let mut dxs = [0.0f32; 4];
-                let mut dys = [0.0f32; 4];
-                vst1q_f32(dxs.as_mut_ptr(), v_dx);
-                vst1q_f32(dys.as_mut_ptr(), v_dy);
-                for i in 0..4 {
-                    if glows[i] > 0.0 {
-                        deposit_segment(canvas, xs[i], ys[i], dxs[i], dys[i], glows[i], tones[i]);
-                    }
+            vst1q_f32(p_nx.add(k), v_nx);
+            vst1q_f32(p_ny.add(k), v_ny);
+            vst1q_f32(p_glow.add(k), v_glow);
+            vst1q_f32(p_tone.add(k), v_tone);
+            if !unit_step {
+                vst1q_f32(p_x.add(k), v_x);
+                vst1q_f32(p_y.add(k), v_y);
+                vst1q_f32(p_dx.add(k), v_dx);
+                vst1q_f32(p_dy.add(k), v_dy);
+                if vmaxvq_u32(vcgtq_f32(
+                    vmaxq_f32(vabsq_f32(v_dx), vabsq_f32(v_dy)),
+                    vdupq_n_f32(1.0),
+                )) != 0
+                {
+                    any_multi = true;
                 }
             }
 
@@ -921,28 +1142,44 @@ fn step_lit_soa_inner<
                 vst1q_f32(ps.x.as_mut_ptr().add(idx), v_nx);
                 vst1q_f32(ps.y.as_mut_ptr().add(idx), v_ny);
             } else {
-                for i in 0..4 {
-                    ps.x[idx + i] = wrap(nxs[i], width);
-                    ps.y[idx + i] = wrap(nys[i], height);
-                }
+                let nxs = *(p_nx.add(k) as *const [f32; 4]);
+                let nys = *(p_ny.add(k) as *const [f32; 4]);
+                wrap_xy_x4_cold(ps, idx, nxs, nys, width, height);
             }
         }
 
         #[cfg(not(target_arch = "aarch64"))]
-        {
+        unsafe {
+            let tone_sins = sin_x4_fast([
+                xs[0] * tone_kx + ys[0] * tone_ky + tone_t,
+                xs[1] * tone_kx + ys[1] * tone_ky + tone_t,
+                xs[2] * tone_kx + ys[2] * tone_ky + tone_t,
+                xs[3] * tone_kx + ys[3] * tone_ky + tone_t,
+            ]);
+            let glint_sins = if HAS_SOUND {
+                sin_x4_fast([
+                    time * (1.0 + 2.0 * ds[0]) + phs[0],
+                    time * (1.0 + 2.0 * ds[1]) + phs[1],
+                    time * (1.0 + 2.0 * ds[2]) + phs[2],
+                    time * (1.0 + 2.0 * ds[3]) + phs[3],
+                ])
+            } else {
+                [0.0; 4]
+            };
             for i in 0..4 {
                 let age = ps.age[idx + i] + dt;
                 ps.age[idx + i] = age;
                 let dx = vx[i] * dt;
                 let dy = vy[i] * dt;
+                let nx = xs[i] + dx;
+                let ny = ys[i] + dy;
+                *p_nx.add(k + i) = nx;
+                *p_ny.add(k + i) = ny;
                 let presence = if HAS_PRESENCE {
                     let p_num = share_limit - ps.rank[idx + i];
                     if p_num <= 0.0 {
-                        ps.x[idx + i] = wrap(xs[i] + dx, width);
-                        ps.y[idx + i] = wrap(ys[i] + dy, height);
-                        continue;
-                    }
-                    if p_num >= RANK_FADE {
+                        0.0
+                    } else if p_num >= RANK_FADE {
                         1.0
                     } else {
                         p_num / RANK_FADE
@@ -950,7 +1187,9 @@ fn step_lit_soa_inner<
                 } else {
                     1.0
                 };
-                let light = if CONST_SHIMMER {
+                let light = if presence <= 0.0 {
+                    0.0
+                } else if CONST_SHIMMER {
                     let base = 0.5 + 0.5 * ds[i];
                     if HAS_SOUND {
                         let glint = 0.7 + 0.3 * glint_sins[i];
@@ -976,22 +1215,84 @@ fn step_lit_soa_inner<
                     } else {
                         edge / FADE_SECS
                     };
-                    let glow = fade * presence * light;
-                    if glow > 0.0 {
-                        let tone = 0.5 + 0.35 * tone_sins[i] + 0.3 * (ds[i] - 0.5);
-                        if unit_step {
-                            canvas.deposit(xs[i] + dx, ys[i] + dy, glow, tone);
-                        } else {
-                            deposit_segment(canvas, xs[i], ys[i], dx, dy, glow, tone);
-                        }
+                    *p_glow.add(k + i) = fade * presence * light;
+                    *p_tone.add(k + i) = 0.5 + 0.35 * tone_sins[i] + 0.3 * (ds[i] - 0.5);
+                } else {
+                    *p_glow.add(k + i) = 0.0;
+                    *p_tone.add(k + i) = 0.0;
+                }
+                if !unit_step {
+                    *p_x.add(k + i) = xs[i];
+                    *p_y.add(k + i) = ys[i];
+                    *p_dx.add(k + i) = dx;
+                    *p_dy.add(k + i) = dy;
+                    if dx.abs().max(dy.abs()) > 1.0 {
+                        any_multi = true;
                     }
                 }
-                ps.x[idx + i] = wrap(xs[i] + dx, width);
-                ps.y[idx + i] = wrap(ys[i] + dy, height);
+                ps.x[idx + i] = wrap(nx, width);
+                ps.y[idx + i] = wrap(ny, height);
             }
         }
 
+        k += 4;
+        if k == DEPOSIT_TILE {
+            // SAFETY: all `DEPOSIT_TILE` slots of active fields were initialized.
+            unsafe {
+                if unit_step || !any_multi {
+                    flush_deposits_unit_full(
+                        canvas,
+                        tile.nx.assume_init_ref(),
+                        tile.ny.assume_init_ref(),
+                        tile.glow.assume_init_ref(),
+                        tile.tone.assume_init_ref(),
+                    );
+                } else {
+                    flush_deposits_seg_full(
+                        canvas,
+                        tile.x.assume_init_ref(),
+                        tile.y.assume_init_ref(),
+                        tile.dx.assume_init_ref(),
+                        tile.dy.assume_init_ref(),
+                        tile.nx.assume_init_ref(),
+                        tile.ny.assume_init_ref(),
+                        tile.glow.assume_init_ref(),
+                        tile.tone.assume_init_ref(),
+                    );
+                }
+            }
+            k = 0;
+            any_multi = false;
+        }
+
         idx += 4;
+    }
+
+    if k > 0 {
+        // SAFETY: slots `0..k` of active fields were initialized.
+        unsafe {
+            if unit_step || !any_multi {
+                flush_deposits_unit_partial(
+                    canvas,
+                    std::slice::from_raw_parts(p_nx, k),
+                    std::slice::from_raw_parts(p_ny, k),
+                    std::slice::from_raw_parts(p_glow, k),
+                    std::slice::from_raw_parts(p_tone, k),
+                );
+            } else {
+                flush_deposits_seg_partial(
+                    canvas,
+                    std::slice::from_raw_parts(p_x, k),
+                    std::slice::from_raw_parts(p_y, k),
+                    std::slice::from_raw_parts(p_dx, k),
+                    std::slice::from_raw_parts(p_dy, k),
+                    std::slice::from_raw_parts(p_nx, k),
+                    std::slice::from_raw_parts(p_ny, k),
+                    std::slice::from_raw_parts(p_glow, k),
+                    std::slice::from_raw_parts(p_tone, k),
+                );
+            }
+        }
     }
 
     if chunks_end < n {
