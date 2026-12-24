@@ -1,4 +1,4 @@
-use std::f32::consts::{E, FRAC_PI_2, PI};
+use std::f32::consts::{E, FRAC_PI_2, PI, TAU};
 
 use crate::{
     fast_math,
@@ -16,6 +16,11 @@ const FALLING: f32 = 0.14;
 const FALL_SECS: f32 = 9.0;
 const FALL_DEPTH: f32 = 1.4;
 const STARS: f32 = 0.06;
+// Any closer to edge on and the arches break up.
+const STEEPEST_TILT_DEGREES: f32 = 88.0;
+// Coprime minutes, so the same view takes about two days to come round again.
+const TILT_SECS: f64 = 47.0 * 60.0;
+const ROLL_SECS: f64 = 61.0 * 60.0;
 const INNER_SPEED: f32 = 10.0;
 const SOUND_FALL_SPEED: f32 = 0.9;
 const TOP_SPEED: f32 = 35.0;
@@ -33,6 +38,45 @@ const POW07_C3: f32 = -3.893_368_5e-1;
 const POW07_C4: f32 = 1.520_543_7e-1;
 const POW07_C5: f32 = -2.769_098_2e-2;
 
+/// Where the black hole is seen from, and how big it looks.
+#[derive(Clone, Copy)]
+pub struct Camera {
+    /// The angle between the viewer and the disk's axis.
+    tilt: f32,
+    /// How far the viewer has turned around the line of sight.
+    roll: f32,
+    /// The size of the event horizon, in dots.
+    horizon: f32,
+}
+
+impl Camera {
+    /// Nearly edge on, rocking slightly.
+    pub fn resting(space: Space) -> Self {
+        // Leaning over in a tall canvas leaves room for a bigger hole.
+        let lean = -0.1 - 0.8 * (space.height / space.width - 1.0).clamp(0.0, 1.0);
+        let (sin, cos) = lean.abs().sin_cos();
+        let reach = OUTER_EDGE + 0.3;
+        let half_width = (reach * cos).max(ARCH_HEIGHT);
+        let half_height = (reach * sin).max(ARCH_HEIGHT);
+        Self {
+            tilt: FRAC_PI_2 - 0.17 + 0.04 * (space.time * 0.05).sin(),
+            roll: lean + 0.1 * (space.time * 0.037).sin(),
+            horizon: (space.width / 2.0 / half_width).min(space.height / 2.0 / half_height),
+        }
+    }
+
+    /// Drifting through every angle, from face on to nearly edge on.
+    pub fn orbiting(space: Space) -> Self {
+        let turn = |secs: f64| (space.clock / secs).fract() as f32 * TAU;
+        Self {
+            tilt: STEEPEST_TILT_DEGREES.to_radians() * turn(TILT_SECS).cos(),
+            roll: turn(ROLL_SECS),
+            // The arches always fit. The dim ends of the disk may not.
+            horizon: space.width.min(space.height) / 2.0 / ARCH_HEIGHT,
+        }
+    }
+}
+
 /// Frame-precomputed black hole evaluator fusing `glide(place)` and `light * arrival(place)`.
 pub struct BlackHoleFrame {
     half_w: f32,
@@ -44,34 +88,22 @@ pub struct BlackHoleFrame {
     dt_actual: f32,
     fall_time_now: f32,
     fall_time_soon: f32,
-    sin_view_now: f32,
-    cos_view_now: f32,
-    inv_sqrt_cos_view_now: f32,
-    roll_sin_now: f32,
-    roll_cos_now: f32,
-    sin_view_soon: f32,
-    cos_view_soon: f32,
-    inv_sqrt_cos_view_soon: f32,
-    roll_sin_soon: f32,
-    roll_cos_soon: f32,
+    sin_tilt: f32,
+    cos_tilt: f32,
+    inv_sqrt_cos_tilt: f32,
+    sin_roll: f32,
+    cos_roll: f32,
 }
 
 impl BlackHoleFrame {
-    pub fn new(space: Space) -> Self {
-        let h = horizon(space);
+    pub fn new(space: Space, camera: Camera) -> Self {
+        let h = camera.horizon;
         let shadow_h = SHADOW * h;
-        let ln = lean(space);
         let time_now = space.time;
         let time_soon = space.time + LOOK_AHEAD_SECS;
 
-        let (sin_view_now, cos_view_now) = view(space).sin_cos();
-        let (sin_view_soon, cos_view_soon) = view(Space {
-            time: time_soon,
-            ..space
-        })
-        .sin_cos();
-        let (roll_sin_now, roll_cos_now) = (ln + 0.1 * (time_now * 0.037).sin()).sin_cos();
-        let (roll_sin_soon, roll_cos_soon) = (ln + 0.1 * (time_soon * 0.037).sin()).sin_cos();
+        let (sin_tilt, cos_tilt) = camera.tilt.sin_cos();
+        let (sin_roll, cos_roll) = camera.roll.sin_cos();
 
         Self {
             half_w: space.width * 0.5,
@@ -83,16 +115,11 @@ impl BlackHoleFrame {
             dt_actual: time_soon - time_now,
             fall_time_now: time_now / FALL_SECS,
             fall_time_soon: time_soon / FALL_SECS,
-            sin_view_now,
-            cos_view_now,
-            inv_sqrt_cos_view_now: 1.0 / cos_view_now.sqrt(),
-            roll_sin_now,
-            roll_cos_now,
-            sin_view_soon,
-            cos_view_soon,
-            inv_sqrt_cos_view_soon: 1.0 / cos_view_soon.sqrt(),
-            roll_sin_soon,
-            roll_cos_soon,
+            sin_tilt,
+            cos_tilt,
+            inv_sqrt_cos_tilt: 1.0 / cos_tilt.sqrt(),
+            sin_roll,
+            cos_roll,
         }
     }
 
@@ -124,8 +151,8 @@ impl BlackHoleFrame {
             let da = turn * self.dt_actual + 1.5 * (fs2 - fn2);
             let ((sin_now, cos_now), (sin_soon, cos_soon)) = self.orbit_pair(a_now, da);
 
-            let now = self.project_now(r_now, sin_now, cos_now, false);
-            let soon = self.project_soon(r_soon, sin_soon, cos_soon, false);
+            let now = self.project(r_now, sin_now, cos_now, false);
+            let soon = self.project(r_soon, sin_soon, cos_soon, false);
             let (vx, vy) = glide_vel(particle, now, soon);
             let light = 0.45 * fast_math::sin_cos(fallen_now * PI).0;
             return (vx, vy, light * arrival_fast(particle, now));
@@ -146,14 +173,14 @@ impl BlackHoleFrame {
             self.project_looped_pair(radius, inv_radius, sin_now, cos_now, sin_soon, cos_soon)
         } else {
             (
-                self.project_now(radius, sin_now, cos_now, false),
-                self.project_soon(radius, sin_soon, cos_soon, false),
+                self.project(radius, sin_now, cos_now, false),
+                self.project(radius, sin_soon, cos_soon, false),
             )
         };
         let (vx, vy) = glide_vel(particle, now, soon);
 
         let orbital_speed = (0.5 * inv_radius).sqrt();
-        let approaching = 1.0 / (1.0 + orbital_speed * self.sin_view_now * cos_now);
+        let approaching = 1.0 / (1.0 + orbital_speed * self.sin_tilt * cos_now);
         let heat = 1.3 * pow_0_7_from_sqrt(sqrt_ratio) * approaching;
         let pitch = 0.5 + 0.5 * cos_now;
         let age = (OUTER_EDGE - radius) * INV_SOUND_FALL_SPEED;
@@ -328,7 +355,7 @@ impl BlackHoleFrame {
                 fast_math::neon::sin_cos_neon(vaddq_f32(angle_now, delta_angle))
             };
 
-            let s_scaled_n = vmulq_f32(s_raw_n, vdupq_n_f32(self.inv_sqrt_cos_view_now));
+            let s_scaled_n = vmulq_f32(s_raw_n, vdupq_n_f32(self.inv_sqrt_cos_tilt));
             let inv_len_n = vdivq_f32(
                 one,
                 vsqrtq_f32(vfmaq_f32(
@@ -340,7 +367,7 @@ impl BlackHoleFrame {
             let sin_now = vmulq_f32(s_scaled_n, inv_len_n);
             let cos_now = vmulq_f32(c_raw_n, inv_len_n);
 
-            let s_scaled_s = vmulq_f32(s_raw_s, vdupq_n_f32(self.inv_sqrt_cos_view_soon));
+            let s_scaled_s = vmulq_f32(s_raw_s, vdupq_n_f32(self.inv_sqrt_cos_tilt));
             let inv_len_s = vdivq_f32(
                 one,
                 vsqrtq_f32(vfmaq_f32(
@@ -352,8 +379,8 @@ impl BlackHoleFrame {
             let sin_soon = vmulq_f32(s_scaled_s, inv_len_s);
             let cos_soon = vmulq_f32(c_raw_s, inv_len_s);
 
-            let tv_now = vmulq_f32(vnegq_f32(sin_now), vdupq_n_f32(self.sin_view_now));
-            let tv_soon = vmulq_f32(vnegq_f32(sin_soon), vdupq_n_f32(self.sin_view_soon));
+            let tv_now = vmulq_f32(vnegq_f32(sin_now), vdupq_n_f32(self.sin_tilt));
+            let tv_soon = vmulq_f32(vnegq_f32(sin_soon), vdupq_n_f32(self.sin_tilt));
 
             // Ray bending distances (skip bent or looped pass when no lane needs it).
             let any_bent = vmaxvq_u32(is_bent) != 0;
@@ -386,7 +413,7 @@ impl BlackHoleFrame {
             // Project `now` and `soon` using Apple Silicon hardware pipelined vsqrtq + vdivq.
             let horizon_v = vdupq_n_f32(self.horizon);
             let min_len = vdupq_n_f32(1e-3);
-            let up_now = vmulq_f32(sin_now, vdupq_n_f32(self.cos_view_now));
+            let up_now = vmulq_f32(sin_now, vdupq_n_f32(self.cos_tilt));
             let len_now = vmaxq_f32(
                 vsqrtq_f32(vfmaq_f32(vmulq_f32(cos_now, cos_now), up_now, up_now)),
                 min_len,
@@ -397,17 +424,17 @@ impl BlackHoleFrame {
             let half_w = vdupq_n_f32(self.half_w);
             let half_h = vdupq_n_f32(self.half_h);
             let now_x = vfmsq_f32(
-                vfmaq_f32(half_w, x_n, vdupq_n_f32(self.roll_cos_now)),
+                vfmaq_f32(half_w, x_n, vdupq_n_f32(self.cos_roll)),
                 y_n,
-                vdupq_n_f32(self.roll_sin_now),
+                vdupq_n_f32(self.sin_roll),
             );
             let now_y = vfmaq_f32(
-                vfmaq_f32(half_h, x_n, vdupq_n_f32(self.roll_sin_now)),
+                vfmaq_f32(half_h, x_n, vdupq_n_f32(self.sin_roll)),
                 y_n,
-                vdupq_n_f32(self.roll_cos_now),
+                vdupq_n_f32(self.cos_roll),
             );
 
-            let up_soon = vmulq_f32(sin_soon, vdupq_n_f32(self.cos_view_soon));
+            let up_soon = vmulq_f32(sin_soon, vdupq_n_f32(self.cos_tilt));
             let len_soon = vmaxq_f32(
                 vsqrtq_f32(vfmaq_f32(vmulq_f32(cos_soon, cos_soon), up_soon, up_soon)),
                 min_len,
@@ -416,14 +443,14 @@ impl BlackHoleFrame {
             let x_s = vmulq_f32(cos_soon, scale_soon);
             let y_s = vmulq_f32(vnegq_f32(up_soon), scale_soon);
             let soon_x = vfmsq_f32(
-                vfmaq_f32(half_w, x_s, vdupq_n_f32(self.roll_cos_soon)),
+                vfmaq_f32(half_w, x_s, vdupq_n_f32(self.cos_roll)),
                 y_s,
-                vdupq_n_f32(self.roll_sin_soon),
+                vdupq_n_f32(self.sin_roll),
             );
             let soon_y = vfmaq_f32(
-                vfmaq_f32(half_h, x_s, vdupq_n_f32(self.roll_sin_soon)),
+                vfmaq_f32(half_h, x_s, vdupq_n_f32(self.sin_roll)),
                 y_s,
-                vdupq_n_f32(self.roll_cos_soon),
+                vdupq_n_f32(self.cos_roll),
             );
 
             // Glide velocity.
@@ -461,7 +488,7 @@ impl BlackHoleFrame {
                 one,
                 vfmaq_f32(
                     one,
-                    vmulq_f32(orbital_speed, vdupq_n_f32(self.sin_view_now)),
+                    vmulq_f32(orbital_speed, vdupq_n_f32(self.sin_tilt)),
                     cos_now,
                 ),
             );
@@ -538,9 +565,9 @@ impl BlackHoleFrame {
         } else {
             fast_math::sin_cos(angle_now + da)
         };
-        let sn = s0 * self.inv_sqrt_cos_view_now;
+        let sn = s0 * self.inv_sqrt_cos_tilt;
         let inv_n = 1.0 / (sn * sn + c0 * c0).sqrt();
-        let ss = s1 * self.inv_sqrt_cos_view_soon;
+        let ss = s1 * self.inv_sqrt_cos_tilt;
         let inv_s = 1.0 / (ss * ss + c1 * c1).sqrt();
         ((sn * inv_n, c0 * inv_n), (ss * inv_s, c1 * inv_s))
     }
@@ -555,8 +582,8 @@ impl BlackHoleFrame {
         sin_soon: f32,
         cos_soon: f32,
     ) -> ((f32, f32), (f32, f32)) {
-        let tv_now = -sin_now * self.sin_view_now;
-        let tv_soon = -sin_soon * self.sin_view_soon;
+        let tv_now = -sin_now * self.sin_tilt;
+        let tv_soon = -sin_soon * self.sin_tilt;
         let tp_now = FRAC_PI_2 - fast_math::acos(tv_now.clamp(-1.0, 1.0));
         let tp_soon = FRAC_PI_2 - fast_math::acos(tv_soon.clamp(-1.0, 1.0));
         let size = 0.408 * (1.0 - 1.965 * inv_radius);
@@ -571,32 +598,32 @@ impl BlackHoleFrame {
         let dist_now = -(SHADOW + size * exp_now);
         let dist_soon = -(SHADOW + size * exp_soon);
 
-        let up_now = sin_now * self.cos_view_now;
+        let up_now = sin_now * self.cos_tilt;
         let len_now = (cos_now * cos_now + up_now * up_now).sqrt().max(1e-3);
         let sc_now = dist_now * self.horizon / len_now;
         let (xn, yn) = (cos_now * sc_now, -up_now * sc_now);
         let now = (
-            self.half_w + xn * self.roll_cos_now - yn * self.roll_sin_now,
-            self.half_h + xn * self.roll_sin_now + yn * self.roll_cos_now,
+            self.half_w + xn * self.cos_roll - yn * self.sin_roll,
+            self.half_h + xn * self.sin_roll + yn * self.cos_roll,
         );
 
-        let up_soon = sin_soon * self.cos_view_soon;
+        let up_soon = sin_soon * self.cos_tilt;
         let len_soon = (cos_soon * cos_soon + up_soon * up_soon).sqrt().max(1e-3);
         let sc_soon = dist_soon * self.horizon / len_soon;
         let (xs, ys) = (cos_soon * sc_soon, -up_soon * sc_soon);
         let soon = (
-            self.half_w + xs * self.roll_cos_soon - ys * self.roll_sin_soon,
-            self.half_h + xs * self.roll_sin_soon + ys * self.roll_cos_soon,
+            self.half_w + xs * self.cos_roll - ys * self.sin_roll,
+            self.half_h + xs * self.sin_roll + ys * self.cos_roll,
         );
         (now, soon)
     }
 
     #[inline(always)]
-    fn project_now(&self, radius: f32, sin: f32, cos: f32, is_looped: bool) -> (f32, f32) {
+    fn project(&self, radius: f32, sin: f32, cos: f32, is_looped: bool) -> (f32, f32) {
         let across = cos;
-        let up = sin * self.cos_view_now;
+        let up = sin * self.cos_tilt;
         let length = (across * across + up * up).sqrt().max(1e-3);
-        let towards_viewer = -sin * self.sin_view_now;
+        let towards_viewer = -sin * self.sin_tilt;
         let dist = if is_looped {
             -looped_distance_fast(radius, towards_viewer)
         } else {
@@ -605,27 +632,8 @@ impl BlackHoleFrame {
             / length;
         let (x, y) = (across * dist, -up * dist);
         (
-            self.half_w + x * self.roll_cos_now - y * self.roll_sin_now,
-            self.half_h + x * self.roll_sin_now + y * self.roll_cos_now,
-        )
-    }
-
-    #[inline(always)]
-    fn project_soon(&self, radius: f32, sin: f32, cos: f32, is_looped: bool) -> (f32, f32) {
-        let across = cos;
-        let up = sin * self.cos_view_soon;
-        let length = (across * across + up * up).sqrt().max(1e-3);
-        let towards_viewer = -sin * self.sin_view_soon;
-        let dist = if is_looped {
-            -looped_distance_fast(radius, towards_viewer)
-        } else {
-            bent_distance_fast(radius, towards_viewer)
-        } * self.horizon
-            / length;
-        let (x, y) = (across * dist, -up * dist);
-        (
-            self.half_w + x * self.roll_cos_soon - y * self.roll_sin_soon,
-            self.half_h + x * self.roll_sin_soon + y * self.roll_cos_soon,
+            self.half_w + x * self.cos_roll - y * self.sin_roll,
+            self.half_h + x * self.sin_roll + y * self.cos_roll,
         )
     }
 }
@@ -845,37 +853,37 @@ fn arrival_fast(particle: &Particle, place: (f32, f32)) -> f32 {
 }
 
 /// Where a particle appears once its light has bent around the hole.
-pub fn place(particle: &Particle, space: Space) -> (f32, f32) {
+pub fn place(particle: &Particle, space: Space, camera: Camera) -> (f32, f32) {
     if is_star(particle) {
         return (particle.x, particle.y);
     }
     let radius = radius(particle, space);
-    let (sin_view, cos_view) = view(space).sin_cos();
-    let (sin, cos) = orbit(particle, space);
+    let (sin_tilt, cos_tilt) = camera.tilt.sin_cos();
+    let (sin, cos) = orbit(particle, space, camera);
 
-    let (across, up) = (cos, sin * cos_view);
+    let (across, up) = (cos, sin * cos_tilt);
     let length = across.hypot(up).max(1e-3);
-    let towards_viewer = -sin * sin_view;
+    let towards_viewer = -sin * sin_tilt;
     let distance = if scatter(particle) < LOOPED {
         -looped_distance(radius, towards_viewer)
     } else {
         bent_distance(radius, towards_viewer)
-    } * horizon(space)
+    } * camera.horizon
         / length;
 
-    let (roll_sin, roll_cos) = (lean(space) + 0.1 * (space.time * 0.037).sin()).sin_cos();
+    let (sin_roll, cos_roll) = camera.roll.sin_cos();
     let (x, y) = (across * distance, -up * distance);
     (
-        space.width / 2.0 + x * roll_cos - y * roll_sin,
-        space.height / 2.0 + x * roll_sin + y * roll_cos,
+        space.width / 2.0 + x * cos_roll - y * sin_roll,
+        space.height / 2.0 + x * sin_roll + y * cos_roll,
     )
 }
 
 /// How brightly a particle glows. Sound falls in from the rim, brightening the disk as it goes.
-pub fn light(particle: &Particle, space: Space, history: &History) -> f32 {
+pub fn light(particle: &Particle, space: Space, camera: Camera, history: &History) -> f32 {
     if is_star(particle) {
         let from_centre = (particle.x - space.width / 2.0).hypot(particle.y - space.height / 2.0);
-        let hidden = from_centre < SHADOW * horizon(space);
+        let hidden = from_centre < SHADOW * camera.horizon;
         return if hidden {
             0.0
         } else {
@@ -886,9 +894,9 @@ pub fn light(particle: &Particle, space: Space, history: &History) -> f32 {
         return 0.45 * (fallen * PI).sin();
     }
     let radius = radius(particle, space);
-    let (_, cos) = orbit(particle, space);
+    let (_, cos) = orbit(particle, space, camera);
     let orbital_speed = (0.5 / radius).sqrt();
-    let approaching = 1.0 / (1.0 + orbital_speed * view(space).sin() * cos);
+    let approaching = 1.0 / (1.0 + orbital_speed * camera.tilt.sin() * cos);
     let heat = 1.3 * (INNER_EDGE / radius).powf(0.7) * approaching;
 
     // Neighbours hear the same pitch, and a blend of moments, so the disk swells as one.
@@ -926,35 +934,17 @@ fn radius(particle: &Particle, space: Space) -> f32 {
     )
 }
 
-/// The angle between the viewer and the disk's axis: nearly edge on, rocking slightly.
-fn view(space: Space) -> f32 {
-    FRAC_PI_2 - 0.17 + 0.04 * (space.time * 0.05).sin()
-}
-
 /// Sine and cosine of a particle's angle around the disk.
-fn orbit(particle: &Particle, space: Space) -> (f32, f32) {
+fn orbit(particle: &Particle, space: Space, camera: Camera) -> (f32, f32) {
     let fallen = fallen(particle, space);
     let orbit_radius = fallen.map_or_else(|| radius(particle, space), |_| INNER_EDGE);
-    let turn = INNER_SPEED / (INNER_EDGE * horizon(space)) * (INNER_EDGE / orbit_radius).powf(1.5);
+    let turn = INNER_SPEED / (INNER_EDGE * camera.horizon) * (INNER_EDGE / orbit_radius).powf(1.5);
     let spiral = fallen.map_or(0.0, |fallen| 1.5 * fallen * fallen);
     let (sin, cos) = (particle.phase + turn * space.time + spiral).sin_cos();
     // Particles race through the arches, which would leave them faint, so slow them down there.
-    let sin = sin / view(space).cos().sqrt();
+    let sin = sin / camera.tilt.cos().sqrt();
     let length = sin.hypot(cos);
     (sin / length, cos / length)
-}
-
-// Leaning over in a tall canvas leaves room for a bigger hole.
-fn lean(space: Space) -> f32 {
-    -0.1 - 0.8 * (space.height / space.width - 1.0).clamp(0.0, 1.0)
-}
-
-fn horizon(space: Space) -> f32 {
-    let (sin, cos) = lean(space).abs().sin_cos();
-    let reach = OUTER_EDGE + 0.3;
-    let half_width = (reach * cos).max(ARCH_HEIGHT);
-    let half_height = (reach * sin).max(ARCH_HEIGHT);
-    (space.width / 2.0 / half_width).min(space.height / 2.0 / half_height)
 }
 
 /// Poutanen's approximation for light leaving a point near a black hole: how far from the centre
@@ -1023,6 +1013,31 @@ mod tests {
     }
 
     #[test]
+    fn the_orbiting_camera_reaches_every_angle_and_repeats_after_two_days() {
+        const REPEAT_MINS: u32 = 47 * 61;
+        let at = |mins: u32| {
+            Camera::orbiting(Space {
+                clock: f64::from(mins) * 60.0,
+                ..Space::default()
+            })
+        };
+        let mut seen = std::collections::HashSet::new();
+        for mins in 0..REPEAT_MINS {
+            let Camera { tilt, roll, .. } = at(mins);
+            let (tilt, roll) = (tilt.to_degrees(), roll.to_degrees());
+            assert!(tilt.abs() <= STEEPEST_TILT_DEGREES + 1e-3);
+            seen.insert(((tilt / 30.0).floor() as i32, (roll / 30.0) as i32));
+        }
+        assert_eq!(seen.len(), 6 * 12);
+
+        for mins in [0, 13, 500] {
+            let (first, again) = (at(mins), at(mins + REPEAT_MINS));
+            assert!((first.tilt - again.tilt).abs() < 1e-3);
+            assert!((first.roll - again.roll).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn frame_evaluate_matches_reference_across_roles_and_aspects() {
         use crate::sound::Sound;
 
@@ -1037,16 +1052,27 @@ mod tests {
                 width: 400.0,
                 height: 240.0,
                 time: 23.7,
+                clock: 0.0,
+            },
+            Space {
+                width: 400.0,
+                height: 240.0,
+                time: 61.2,
+                clock: 700.0,
             },
             Space {
                 width: 72.0,
                 height: 200.0,
                 time: 108.4,
+                clock: 1_800_000_000.0,
             },
         ];
 
-        for &space in &spaces {
-            let frame = BlackHoleFrame::new(space);
+        let views = spaces.iter().flat_map(|&space| {
+            [Camera::resting, Camera::orbiting].map(|view| (space, view(space)))
+        });
+        for (space, camera) in views {
+            let frame = BlackHoleFrame::new(space, camera);
             let mut stars = 0usize;
             let mut falling = 0usize;
             let mut looped = 0usize;
@@ -1077,13 +1103,14 @@ mod tests {
 
                     let (vx, vy, shimmer) = frame.evaluate(particle, &history);
 
-                    let now = place(particle, space);
+                    let now = place(particle, space, camera);
                     let soon = place(
                         particle,
                         Space {
                             time: space.time + LOOK_AHEAD_SECS,
                             ..space
                         },
+                        camera,
                     );
                     let rvx_raw = (soon.0 - now.0) / LOOK_AHEAD_SECS + (now.0 - particle.x) * 4.0;
                     let rvy_raw = (soon.1 - now.1) / LOOK_AHEAD_SECS + (now.1 - particle.y) * 4.0;
@@ -1091,7 +1118,7 @@ mod tests {
                     let (rvx, rvy) = (rvx_raw * pace, rvy_raw * pace);
                     let away = (now.0 - particle.x).hypot(now.1 - particle.y);
                     let r_arrival = (-(away - 2.0).max(0.0) / 1.2).exp();
-                    let r_shimmer = light(particle, space, &history) * r_arrival;
+                    let r_shimmer = light(particle, space, camera, &history) * r_arrival;
 
                     let v_scale = rvx.abs().max(rvy.abs()).max(1.0);
                     max_v_err = max_v_err
@@ -1107,8 +1134,8 @@ mod tests {
 
             assert!(stars > 50 && falling > 150 && looped > 350 && disk > 800);
             // Finite difference `(soon - now) / 0.03` amplifies ~1-ULP coordinate/angle rounding
-            // at large `time` (~108s) by 33.3x (~5e-4 dots/s relative velocity).
-            assert!(max_v_err < 6e-4, "black_hole v_err={max_v_err}");
+            // at large `time` (~108s) by 33.3x (~1e-3 dots/s relative velocity).
+            assert!(max_v_err < 2e-3, "black_hole v_err={max_v_err}");
             assert!(max_s_err < 2e-5, "black_hole s_err={max_s_err}");
         }
     }

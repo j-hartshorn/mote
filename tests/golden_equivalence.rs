@@ -9,7 +9,8 @@ use std::{
 
 use clap::ValueEnum;
 use mote::{
-    COVERAGES, HELP, SPEEDS, black_hole,
+    COVERAGES, HELP, SPEEDS,
+    black_hole::{self, Camera},
     canvas::Canvas,
     draw_notice,
     field::{Field, Particle, Space},
@@ -802,6 +803,7 @@ fn enum_variants_order_and_metadata_invariants() {
             "river",
             "chladni",
             "black-hole",
+            "black-hole-orbit",
             "mandala",
             "harmonograph",
             "incense",
@@ -823,7 +825,7 @@ fn enum_variants_order_and_metadata_invariants() {
 }
 
 #[test]
-fn all_23_patterns_golden() {
+fn all_24_patterns_golden() {
     let mut frames = Vec::new();
     for (idx, &pattern) in Pattern::value_variants().iter().enumerate() {
         let mut rig = TestRig::new(60, 24, 0x5EED_0100 + idx as u64);
@@ -1099,7 +1101,7 @@ fn swell_and_audio_reactivity_golden() {
 fn tall_canvas_black_hole_and_speed_scaling_golden() {
     let mut frames = Vec::new();
 
-    // Tall aspect ratio (36x50 cells = 72x200 dots) exercises black_hole::lean().
+    // Tall aspect ratio (36x50 cells = 72x200 dots) exercises the resting camera's lean.
     let mut tall = TestRig::new(36, 50, 0x5EED_0500);
     for i in 1..=75 {
         if i == 74 {
@@ -1279,6 +1281,7 @@ fn component_math_golden() {
         width: 240.0,
         height: 160.0,
         time: 12.5,
+        clock: 0.0,
     };
     let mut history = History::default();
     for i in 0..80 {
@@ -1313,11 +1316,12 @@ fn component_math_golden() {
     }
 
     // BlackHole & Incense across seeded particles covering stars/falling/looped/disk & stick/plume/return
+    let camera = Camera::resting(space);
     fastrand::seed(0xC0DE_0001);
     for i in 0..16 {
         let p = Particle::spawn(space);
-        let (bx, by) = black_hole::place(&p, space);
-        let bl = black_hole::light(&p, space, &history);
+        let (bx, by) = black_hole::place(&p, space, camera);
+        let bl = black_hole::light(&p, space, camera, &history);
         let (ix, iy) = incense::place(&p, space);
         let il = incense::light(&p, space, &history);
         actual.push((format!("bh[{i}].x"), bx));
@@ -1522,7 +1526,7 @@ impl RendererTestRig {
 }
 
 #[test]
-fn terminal_renderer_all_23_patterns_golden() {
+fn terminal_renderer_all_24_patterns_golden() {
     let mut frames = Vec::new();
     for (idx, &pattern) in Pattern::value_variants().iter().enumerate() {
         let mut rig = RendererTestRig::new(60, 24, 0x5EED_0100 + idx as u64);

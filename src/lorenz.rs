@@ -109,6 +109,7 @@ mod tests {
         width: 240.0,
         height: 160.0,
         time: 0.0,
+        clock: 0.0,
     };
 
     fn places(time: f32) -> impl Iterator<Item = (f32, f32)> {

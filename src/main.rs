@@ -1,6 +1,6 @@
 use std::{
     io::{Write, stdout},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Result;
@@ -104,7 +104,7 @@ impl App {
             notice: None,
             canvas: Canvas::default(),
             canvas_size: Size::default(),
-            field: Field::default(),
+            field: Field::starting_at(secs_since_epoch()),
         };
         if args.sound {
             app.listen();
@@ -372,6 +372,13 @@ fn is_same_key(a: KeyCode, b: KeyCode) -> bool {
         (KeyCode::Char(a), KeyCode::Char(b)) => a.eq_ignore_ascii_case(&b),
         _ => a == b,
     }
+}
+
+fn secs_since_epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
 }
 
 fn cycle<T: ValueEnum + PartialEq>(current: T, step: isize) -> T {

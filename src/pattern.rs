@@ -8,7 +8,7 @@ use clap::ValueEnum;
 #[cfg(target_arch = "aarch64")]
 use crate::field::neon_cos_turns;
 use crate::{
-    black_hole::{self, BlackHoleFrame},
+    black_hole::{self, BlackHoleFrame, Camera},
     canvas::Canvas,
     fast_math,
     field::{
@@ -62,6 +62,8 @@ pub enum Pattern {
     Chladni,
     /// A black hole, its glowing disk bent into view by gravity
     BlackHole,
+    /// The black hole from every angle, as you drift slowly around it
+    BlackHoleOrbit,
     /// Sand on a round plate, gathering into rosettes
     Mandala,
     /// A looping curve drawn by swinging pendulums
@@ -93,7 +95,7 @@ impl Pattern {
             Self::Eddies => 1.2,
             Self::River => 1.0,
             Self::Chladni => 0.5,
-            Self::BlackHole => 0.7,
+            Self::BlackHole | Self::BlackHoleOrbit => 0.7,
             Self::Mandala => 0.5,
             Self::Harmonograph => 0.6,
             Self::Incense => 0.9,
@@ -122,7 +124,7 @@ impl Pattern {
             Self::Eddies => 0.6,
             Self::River => 0.6,
             Self::Chladni => 3.0,
-            Self::BlackHole => 4.0,
+            Self::BlackHole | Self::BlackHoleOrbit => 4.0,
             Self::Mandala => 3.0,
             Self::Harmonograph => 2.0,
             Self::Incense => 3.0,
@@ -148,6 +150,7 @@ impl Pattern {
                 | Self::Ridges
                 | Self::Reeds
                 | Self::BlackHole
+                | Self::BlackHoleOrbit
                 | Self::Incense
         )
     }
@@ -161,6 +164,7 @@ impl Pattern {
             width,
             height,
             time,
+            ..
         } = space;
         let (nx, ny) = space.centred(particle);
         let Memory { history, morph, .. } = memory;
@@ -246,7 +250,12 @@ impl Pattern {
             }
             Self::Chladni => sand_drift(morph.to_still_line(x, y, space)),
             Self::Mandala => sand_drift(morph.to_still_rosette(x, y, space)),
-            Self::BlackHole => glide(particle, space, |space| black_hole::place(particle, space)),
+            Self::BlackHole => glide(particle, space, |space| {
+                black_hole::place(particle, space, Camera::resting(space))
+            }),
+            Self::BlackHoleOrbit => glide(particle, space, |space| {
+                black_hole::place(particle, space, Camera::orbiting(space))
+            }),
             Self::Incense => glide(particle, space, |space| incense::place(particle, space)),
             Self::Harmonograph => glide(particle, space, |space| on_curve(particle, space, morph)),
             Self::Lorenz => glide(particle, space, |space| LorenzFrame::new(space).place(phase)),
@@ -262,6 +271,7 @@ impl Pattern {
             width,
             height,
             time,
+            ..
         } = space;
         let Memory { history, morph, .. } = memory;
         match self {
@@ -276,8 +286,14 @@ impl Pattern {
             }
             Self::Ripples => ripples(x, y, space),
             Self::BlackHole => {
-                black_hole::light(particle, space, history)
-                    * arrival(particle, black_hole::place(particle, space))
+                let camera = Camera::resting(space);
+                black_hole::light(particle, space, camera, history)
+                    * arrival(particle, black_hole::place(particle, space, camera))
+            }
+            Self::BlackHoleOrbit => {
+                let camera = Camera::orbiting(space);
+                black_hole::light(particle, space, camera, history)
+                    * arrival(particle, black_hole::place(particle, space, camera))
             }
             Self::Incense => {
                 incense::light(particle, space, history)
@@ -368,7 +384,14 @@ impl Pattern {
             Self::Mandala => {
                 step_mandala_soa(particles, space, &memory.morph, dt, share, sound, canvas)
             }
-            Self::BlackHole => step_black_hole_soa(particles, space, &memory.history, dt, canvas),
+            Self::BlackHole => {
+                let camera = Camera::resting(space);
+                step_black_hole_soa(particles, space, camera, &memory.history, dt, canvas)
+            }
+            Self::BlackHoleOrbit => {
+                let camera = Camera::orbiting(space);
+                step_black_hole_soa(particles, space, camera, &memory.history, dt, canvas)
+            }
             Self::Incense => step_incense_soa(particles, space, &memory.history, dt, canvas),
             Self::Harmonograph => {
                 step_harmonograph_soa(particles, space, &memory.morph, dt, share, sound, canvas)
@@ -1731,11 +1754,12 @@ fn step_mandala_soa(
 fn step_black_hole_soa(
     particles: &mut ParticleSoA,
     space: Space,
+    camera: Camera,
     history: &History,
     dt: f32,
     canvas: &mut Canvas,
 ) {
-    let frame = BlackHoleFrame::new(space);
+    let frame = BlackHoleFrame::new(space, camera);
     let unit = 35.0 * dt <= 1.0;
     step_sound_drawn_soa(
         particles,
@@ -3427,6 +3451,7 @@ fn current(x: f32, y: f32, space: Space, wavelength: f32) -> (f32, f32) {
         width,
         height,
         time,
+        ..
     } = space;
     const WAVES: [(f32, f32, f32); 4] = [
         (0.96, 0.28, 0.11),
@@ -3485,6 +3510,7 @@ mod tests {
                     | Pattern::Breathe
                     | Pattern::Chladni
                     | Pattern::BlackHole
+                    | Pattern::BlackHoleOrbit
                     | Pattern::Mandala
                     | Pattern::Harmonograph
                     | Pattern::Incense

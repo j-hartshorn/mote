@@ -164,6 +164,8 @@ pub struct Space {
     pub width: f32,
     pub height: f32,
     pub time: f32,
+    /// Like `time`, but carries on between runs and stays precise for days.
+    pub clock: f64,
 }
 
 impl Space {
@@ -215,6 +217,16 @@ pub struct Field {
 }
 
 impl Field {
+    pub fn starting_at(clock: f64) -> Self {
+        Self {
+            space: Space {
+                clock,
+                ..Space::default()
+            },
+            ..Self::default()
+        }
+    }
+
     pub fn resize(&mut self, width: f32, height: f32) {
         let sx = width / self.space.width;
         let sy = height / self.space.height;
@@ -242,6 +254,7 @@ impl Field {
         );
 
         self.space.time += dt;
+        self.space.clock += f64::from(dt);
         let space = self.space;
         let heard = sound.unwrap_or_else(|| Sound::idle(space.time));
         self.memory.history.record(dt, heard.levels);

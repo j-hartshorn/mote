@@ -26,7 +26,7 @@ mote
 | <img src="assets/flow.gif" alt="flow pattern" width="200"> | <img src="assets/mandala.gif" alt="mandala pattern" width="200"> | <img src="assets/borealis.gif" alt="borealis pattern" width="200"> | <img src="assets/waterfall.gif" alt="waterfall pattern" width="200"> |
 | **flow**<br>ribbons on a slow current | **mandala**<br>the plate, but round | **borealis**<br>no flight to Tromsø needed | **waterfall**<br>a spectrogram, falling |
 
-Also: `drift` `orbit` `waves` `rain` `fireflies` `ripples` `helix` `breathe` `lanterns` `halo` `reeds` `eddies` `harmonograph` `black-hole` `lorenz`
+Also: `drift` `orbit` `waves` `rain` `fireflies` `ripples` `helix` `breathe` `lanterns` `halo` `reeds` `eddies` `harmonograph` `black-hole` `black-hole-orbit` `lorenz`
 
 And fifteen palettes to pour over them:
 
@@ -75,7 +75,7 @@ Sound is analysed in memory and goes nowhere else.
 ## Under the hood
 
 - **Everything is braille.** Each character cell is a 2×4 grid of dots, so a terminal has more pixels than you'd think.
-- **The black hole is (mostly) real.** Every particle orbits a flat disk. The arch is what's left after its light bends around the hole, using [Poutanen's approximation](https://arxiv.org/abs/1909.05732) checked against traced rays.
+- **The black hole is (mostly) real.** Every particle orbits a flat disk. The arch is what's left after its light bends around the hole, using [Poutanen's approximation](https://arxiv.org/abs/1909.05732) checked against traced rays. `black-hole-orbit` drifts through every angle, from face on to nearly edge on, and takes about two days to repeat.
 - **The sand never repeats itself.** Each figure blends sixteen vibrations, and each runs on a prime-number clock so they practically never line up the same way twice.
 - **It's light.** Usually 2 to 5% of one core in a side pane, on an M4 Pro.
 

@@ -1421,6 +1421,7 @@ mod tests {
         width: 100.0,
         height: 240.0,
         time: 3.0,
+        clock: 0.0,
     };
 
     fn after(secs: f32, loudness: Levels) -> Morph {
@@ -1508,16 +1509,19 @@ mod tests {
                 width: 240.0,
                 height: 160.0,
                 time: 4.2,
+                clock: 0.0,
             },
             Space {
                 width: 400.0,
                 height: 240.0,
                 time: 17.8,
+                clock: 0.0,
             },
             Space {
                 width: 72.0,
                 height: 200.0,
                 time: 91.3,
+                clock: 0.0,
             },
         ];
 

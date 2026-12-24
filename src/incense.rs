@@ -688,6 +688,7 @@ mod tests {
             width: 100.0,
             height: 240.0,
             time: 50.0,
+            clock: 0.0,
         };
         let widest = |heights: std::ops::Range<f32>| {
             (0..4000)
@@ -717,11 +718,13 @@ mod tests {
                 width: 400.0,
                 height: 240.0,
                 time: 42.3,
+                clock: 0.0,
             },
             Space {
                 width: 72.0,
                 height: 200.0,
                 time: 121.6,
+                clock: 0.0,
             },
         ];
 
