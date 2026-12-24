@@ -16,6 +16,8 @@ const PERIOD_SECS: [f32; WAVES] = [
 ];
 // Sand needs time to gather before the figure moves on. Must be whole, so turns wrap cleanly.
 const PLATE_SLOWDOWN: f32 = 3.0;
+// Slow enough that a line drawn by the pendulums holds still. Must be a multiple of PLATE_SLOWDOWN.
+const PENDULUM_SLOWDOWN: f32 = 24.0;
 const SILENCE: f32 = 1e-3;
 const AVERAGE_STRENGTH: f32 = 0.25;
 const GOLDEN_ANGLE: f32 = 2.399_963;
@@ -51,7 +53,7 @@ impl Morph {
         }
         for (wave, turn) in self.turns.iter_mut().enumerate() {
             let pace = 0.4 + 0.6 * self.strengths[wave] / AVERAGE_STRENGTH;
-            *turn = (*turn + dt * pace / PERIOD_SECS[wave]) % PLATE_SLOWDOWN;
+            *turn = (*turn + dt * pace / PERIOD_SECS[wave]) % PENDULUM_SLOWDOWN;
         }
     }
 
@@ -156,15 +158,9 @@ impl Morph {
         )
     }
 
-    /// A point on the curve drawn by four swinging pendulums, from -1 to 1 on each axis.
-    pub fn pendulums(&self, along: f32) -> (f32, f32) {
-        let swing = |wave: usize, beats: f32| {
-            (along * beats + self.turns[wave] * TAU / PLATE_SLOWDOWN).sin()
-        };
-        (
-            0.7 * swing(4, 1.0) + 0.3 * swing(7, 3.0),
-            0.7 * swing(9, 2.0) + 0.3 * swing(12, 1.0),
-        )
+    /// How far round a pendulum paced by this wave has slowly swung, in radians.
+    pub fn swing(&self, wave: usize) -> f32 {
+        self.turns[wave] * TAU / PENDULUM_SLOWDOWN
     }
 
     /// Precomputes frame-invariant data for [`Self::to_still_line`] (`Chladni`).
@@ -378,30 +374,6 @@ impl Morph {
             inv_step0: (1.0 / step0) as f32,
             inv_step1: (1.0 / step1) as f32,
             lut,
-        }
-    }
-
-    /// Precomputes frame-invariant data for [`Self::pendulums`] (`Harmonograph`).
-    pub fn pendulum_frame(&self) -> MorphPendulumFrame {
-        let factor = TAU / PLATE_SLOWDOWN;
-        let p0 = self.turns[4] * factor;
-        let p1 = self.turns[7] * factor;
-        let p2 = self.turns[9] * factor;
-        let p3 = self.turns[12] * factor;
-        let (s0, c0) = p0.sin_cos();
-        let (s1, c1) = p1.sin_cos();
-        let (s2, c2) = p2.sin_cos();
-        let (s3, c3) = p3.sin_cos();
-        MorphPendulumFrame {
-            phase: [p0, p1, p2, p3],
-            x1_sin: 0.7 * c0,
-            x1_cos: 0.7 * s0,
-            x3_sin: 0.3 * c1,
-            x3_cos: 0.3 * s1,
-            y2_sin: 0.7 * c2,
-            y2_cos: 0.7 * s2,
-            y1_sin: 0.3 * c3,
-            y1_cos: 0.3 * s3,
         }
     }
 
@@ -1165,100 +1137,6 @@ fn eval_rosette_seg(
     }
 }
 
-/// Frame-precomputed pendulum evaluator (`Harmonograph`).
-#[derive(Clone, Copy)]
-pub struct MorphPendulumFrame {
-    phase: [f32; 4],
-    x1_sin: f32,
-    x1_cos: f32,
-    x3_sin: f32,
-    x3_cos: f32,
-    y2_sin: f32,
-    y2_cos: f32,
-    y1_sin: f32,
-    y1_cos: f32,
-}
-
-impl MorphPendulumFrame {
-    #[inline(always)]
-    pub fn pendulums(&self, along: f32) -> (f32, f32) {
-        let (s, _) = fast_math::sin_cos_x4([
-            along + self.phase[0],
-            along * 3.0 + self.phase[1],
-            along * 2.0 + self.phase[2],
-            along + self.phase[3],
-        ]);
-        (0.7 * s[0] + 0.3 * s[1], 0.7 * s[2] + 0.3 * s[3])
-    }
-
-    /// Four-wide SIMD pendulum evaluator using a single `sin_cos_x4` across all 4 particles.
-    #[inline(always)]
-    pub fn pendulums_x4(&self, along: [f32; 4]) -> ([f32; 4], [f32; 4]) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            use std::arch::aarch64::*;
-            // SAFETY: NEON is baseline on aarch64.
-            unsafe {
-                let (s1, c1) = fast_math::neon::sin_cos_neon(vld1q_f32(along.as_ptr()));
-                let two = vdupq_n_f32(2.0);
-                let s2 = vmulq_f32(two, vmulq_f32(s1, c1));
-                let c2 = vfmsq_f32(vmulq_f32(c1, c1), s1, s1);
-                let s3 = vfmaq_f32(vmulq_f32(s2, c1), c2, s1);
-                let c3 = vfmsq_f32(vmulq_f32(c2, c1), s2, s1);
-
-                let px = vfmaq_f32(
-                    vfmaq_f32(
-                        vfmaq_f32(
-                            vmulq_f32(vdupq_n_f32(self.x1_sin), s1),
-                            vdupq_n_f32(self.x1_cos),
-                            c1,
-                        ),
-                        vdupq_n_f32(self.x3_sin),
-                        s3,
-                    ),
-                    vdupq_n_f32(self.x3_cos),
-                    c3,
-                );
-                let py = vfmaq_f32(
-                    vfmaq_f32(
-                        vfmaq_f32(
-                            vmulq_f32(vdupq_n_f32(self.y2_sin), s2),
-                            vdupq_n_f32(self.y2_cos),
-                            c2,
-                        ),
-                        vdupq_n_f32(self.y1_sin),
-                        s1,
-                    ),
-                    vdupq_n_f32(self.y1_cos),
-                    c1,
-                );
-                let mut out_x = [0.0f32; 4];
-                let mut out_y = [0.0f32; 4];
-                vst1q_f32(out_x.as_mut_ptr(), px);
-                vst1q_f32(out_y.as_mut_ptr(), py);
-                (out_x, out_y)
-            }
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let (s1, c1) = fast_math::sin_cos_x4(along);
-            let mut out_x = [0.0; 4];
-            let mut out_y = [0.0; 4];
-            for i in 0..4 {
-                let s2 = 2.0 * s1[i] * c1[i];
-                let c2 = c1[i] * c1[i] - s1[i] * s1[i];
-                let s3 = s2 * c1[i] + c2 * s1[i];
-                let c3 = c2 * c1[i] - s2 * s1[i];
-                out_x[i] =
-                    self.x1_sin * s1[i] + self.x1_cos * c1[i] + self.x3_sin * s3 + self.x3_cos * c3;
-                out_y[i] =
-                    self.y2_sin * s2 + self.y2_cos * c2 + self.y1_sin * s1[i] + self.y1_cos * c1[i];
-            }
-            (out_x, out_y)
-        }
-    }
-}
-
 #[inline(always)]
 fn fill_harmonics_uninit(
     theta: f32,
@@ -1531,7 +1409,6 @@ mod tests {
             let eddies_f = morph.eddies_frame(space);
             let meander_f = morph.meander_frame(space);
             let rosette_f = morph.rosette_frame(space);
-            let pendulum_f = morph.pendulum_frame();
 
             let mut max_plate = 0.0f32;
             let mut max_eddies = 0.0f32;
@@ -1621,37 +1498,12 @@ mod tests {
                     .max((ry4[lane] - rry).abs() / r_scale);
             }
 
-            let mut max_pendulum = 0.0f32;
-            let mut max_pendulum_x4 = 0.0f32;
-            for i in (0..400).step_by(4) {
-                let alongs = [
-                    i as f32 * 0.05,
-                    (i + 1) as f32 * 0.05,
-                    (i + 2) as f32 * 0.05,
-                    (i + 3) as f32 * 0.05,
-                ];
-                let (ax4, ay4) = pendulum_f.pendulums_x4(alongs);
-                for lane in 0..4 {
-                    let (ax, ay) = pendulum_f.pendulums(alongs[lane]);
-                    let (rax, ray) = morph.pendulums(alongs[lane]);
-                    max_pendulum = max_pendulum.max((ax - rax).abs()).max((ay - ray).abs());
-                    max_pendulum_x4 = max_pendulum_x4
-                        .max((ax4[lane] - rax).abs())
-                        .max((ay4[lane] - ray).abs());
-                }
-            }
-
             // `downhill` divides by `slope^2 + 2e-4`, amplifying ~1e-5 slope rounding near flat
             // extrema; post-`sand_drift` velocities stay well below 2e-5.
             assert!(max_plate < 5e-5, "plate max_err={max_plate}");
             assert!(max_eddies < 1e-5, "eddies max_err={max_eddies}");
             assert!(max_meander < 1e-5, "meander max_err={max_meander}");
             assert!(max_rosette < 1.5e-4, "rosette max_err={max_rosette}");
-            assert!(max_pendulum < 1e-6, "pendulum max_err={max_pendulum}");
-            assert!(
-                max_pendulum_x4 < 5e-6,
-                "pendulum_x4 max_err={max_pendulum_x4}"
-            );
         }
     }
 }

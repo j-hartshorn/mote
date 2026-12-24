@@ -14,6 +14,7 @@ use mote::{
     canvas::Canvas,
     draw_notice,
     field::{Field, Particle, Space},
+    harmonograph::HarmonographFrame,
     history::History,
     incense,
     menu::Menu,
@@ -1309,10 +1310,11 @@ fn component_math_golden() {
         actual.push((format!("morph.rosette({x},{y}).x"), rx));
         actual.push((format!("morph.rosette({x},{y}).y"), ry));
     }
-    for &along in &[0.0, 1.25, 3.75] {
-        let (px, py) = morph.pendulums(along);
-        actual.push((format!("morph.pendulums({along}).x"), px));
-        actual.push((format!("morph.pendulums({along}).y"), py));
+    let harmonograph = HarmonographFrame::new(space, &morph);
+    for &phase in &[0.0, 1.25, 3.75] {
+        let (hx, hy) = harmonograph.place(phase);
+        actual.push((format!("harmonograph({phase}).x"), hx));
+        actual.push((format!("harmonograph({phase}).y"), hy));
     }
 
     // BlackHole & Incense across seeded particles covering stars/falling/looped/disk & stick/plume/return

@@ -2,6 +2,7 @@ pub mod black_hole;
 pub mod canvas;
 pub mod fast_math;
 pub mod field;
+pub mod harmonograph;
 pub mod history;
 pub mod incense;
 pub mod lorenz;

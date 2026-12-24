@@ -15,6 +15,7 @@ use crate::{
         Memory, Particle, ParticleSoA, Space, deposit_segment, sin_cos_x4_fast, sin_x4_fast,
         step_lit_soa, step_sound_drawn_range, step_sound_drawn_soa, wrap, wrap_xy_x4_cold,
     },
+    harmonograph::HarmonographFrame,
     history::History,
     incense::{self, IncenseFrame},
     lorenz::LorenzFrame,
@@ -66,7 +67,7 @@ pub enum Pattern {
     BlackHoleOrbit,
     /// Sand on a round plate, gathering into rosettes
     Mandala,
-    /// A looping curve drawn by swinging pendulums
+    /// An endless line drawn by swinging pendulums, each loop beside the last
     Harmonograph,
     /// A thread of smoke that rises, then rolls over into curls
     Incense,
@@ -257,7 +258,9 @@ impl Pattern {
                 black_hole::place(particle, space, Camera::orbiting(space))
             }),
             Self::Incense => glide(particle, space, |space| incense::place(particle, space)),
-            Self::Harmonograph => glide(particle, space, |space| on_curve(particle, space, morph)),
+            Self::Harmonograph => glide(particle, space, |space| {
+                HarmonographFrame::new(space, morph).place(phase)
+            }),
             Self::Lorenz => glide(particle, space, |space| LorenzFrame::new(space).place(phase)),
         }
     }
@@ -299,7 +302,9 @@ impl Pattern {
                 incense::light(particle, space, history)
                     * arrival(particle, incense::place(particle, space))
             }
-            Self::Harmonograph => arrival(particle, on_curve(particle, space, morph)),
+            Self::Harmonograph => {
+                arrival(particle, HarmonographFrame::new(space, morph).place(phase))
+            }
             Self::Lorenz => arrival(particle, LorenzFrame::new(space).place(phase)),
             Self::Helix => 0.6 + 0.4 * helix_angle(particle, time).cos(),
             Self::Borealis => {
@@ -1825,13 +1830,14 @@ fn step_harmonograph_soa(
     sound: Option<Sound>,
     canvas: &mut Canvas,
 ) {
-    let frame = morph.pendulum_frame();
-    let half_w = space.width * 0.5;
-    let half_h = space.height * 0.5;
-    let w_47 = space.width * 0.47;
-    let h_47 = space.height * 0.47;
-    let t_now = space.time * 0.03;
-    let t_soon = (space.time + LOOK_AHEAD_SECS) * 0.03;
+    let now = HarmonographFrame::new(space, morph);
+    let soon = HarmonographFrame::new(
+        Space {
+            time: space.time + LOOK_AHEAD_SECS,
+            ..space
+        },
+        morph,
+    );
     let unit = 35.0 * dt <= 1.0;
     step_lit_soa::<false, _, _>(
         particles,
@@ -1841,72 +1847,17 @@ fn step_harmonograph_soa(
         sound,
         unit,
         canvas,
-        |xs, ys, ds, phs| {
-            let (ax0, ay0) = frame.pendulums_x4([
-                phs[0] + t_now,
-                phs[1] + t_now,
-                phs[2] + t_now,
-                phs[3] + t_now,
-            ]);
-            let (ax1, ay1) = frame.pendulums_x4([
-                phs[0] + t_soon,
-                phs[1] + t_soon,
-                phs[2] + t_soon,
-                phs[3] + t_soon,
-            ]);
-            #[cfg(target_arch = "aarch64")]
-            let (now_x, now_y, soon_x, soon_y) = unsafe {
-                let v_d = vld1q_f32(ds.as_ptr());
-                let v_strand = vrndmq_f32(vmulq_f32(v_d, vdupq_n_f32(6.0)));
-                let v_size = vfmsq_f32(vdupq_n_f32(1.0), vdupq_n_f32(0.05), v_strand);
-                let v_sx = vmulq_f32(vdupq_n_f32(w_47), v_size);
-                let v_sy = vmulq_f32(vdupq_n_f32(h_47), v_size);
-                let v_hw = vdupq_n_f32(half_w);
-                let v_hh = vdupq_n_f32(half_h);
-                let mut nx = [0.0f32; 4];
-                let mut ny = [0.0f32; 4];
-                let mut sx = [0.0f32; 4];
-                let mut sy = [0.0f32; 4];
-                vst1q_f32(nx.as_mut_ptr(), vfmaq_f32(v_hw, v_sx, vld1q_f32(ax0.as_ptr())));
-                vst1q_f32(ny.as_mut_ptr(), vfmaq_f32(v_hh, v_sy, vld1q_f32(ay0.as_ptr())));
-                vst1q_f32(sx.as_mut_ptr(), vfmaq_f32(v_hw, v_sx, vld1q_f32(ax1.as_ptr())));
-                vst1q_f32(sy.as_mut_ptr(), vfmaq_f32(v_hh, v_sy, vld1q_f32(ay1.as_ptr())));
-                (nx, ny, sx, sy)
-            };
-            #[cfg(not(target_arch = "aarch64"))]
-            let (now_x, now_y, soon_x, soon_y) = {
-                let mut now_x = [0.0; 4];
-                let mut now_y = [0.0; 4];
-                let mut soon_x = [0.0; 4];
-                let mut soon_y = [0.0; 4];
-                for i in 0..4 {
-                    let strand = (ds[i] * 6.0).floor();
-                    let size = 1.0 - 0.05 * strand;
-                    let sx = w_47 * size;
-                    let sy = h_47 * size;
-                    now_x[i] = half_w + sx * ax0[i];
-                    now_y[i] = half_h + sy * ay0[i];
-                    soon_x[i] = half_w + sx * ax1[i];
-                    soon_y[i] = half_h + sy * ay1[i];
-                }
-                (now_x, now_y, soon_x, soon_y)
-            };
+        |xs, ys, _, phs| {
+            let (now_x, now_y) = now.place_x4(phs);
+            let (soon_x, soon_y) = soon.place_x4(phs);
             let (vx, vy) = glide_from_x4(xs, ys, now_x, now_y, soon_x, soon_y);
-            let shimmer = arrival_fast_x4(xs, ys, now_x, now_y);
-            (vx, vy, shimmer)
+            (vx, vy, arrival_fast_x4(xs, ys, now_x, now_y))
         },
-        |x, y, depth, phase, visible| {
-            let strand = (depth * 6.0).floor();
-            let size = 1.0 - 0.05 * strand;
-            let sx = w_47 * size;
-            let sy = h_47 * size;
-            let (ax0, ay0) = frame.pendulums(phase + t_now);
-            let (ax1, ay1) = frame.pendulums(phase + t_soon);
-            let now = (half_w + sx * ax0, half_h + sy * ay0);
-            let soon = (half_w + sx * ax1, half_h + sy * ay1);
-            let (vx, vy) = glide_from_xy(x, y, now, soon);
+        |x, y, _, phase, visible| {
+            let place = now.place(phase);
+            let (vx, vy) = glide_from_xy(x, y, place, soon.place(phase));
             let shimmer = if visible {
-                arrival_fast_xy(x, y, now)
+                arrival_fast_xy(x, y, place)
             } else {
                 0.0
             };
@@ -3396,16 +3347,6 @@ fn glide(particle: &Particle, space: Space, place: impl Fn(Space) -> (f32, f32))
 fn arrival(particle: &Particle, place: (f32, f32)) -> f32 {
     let away = (place.0 - particle.x).hypot(place.1 - particle.y);
     (-(away - 2.0).max(0.0) / 1.2).exp()
-}
-
-fn on_curve(particle: &Particle, space: Space, morph: &Morph) -> (f32, f32) {
-    let strand = (particle.depth * 6.0).floor();
-    let (across, down) = morph.pendulums(particle.phase + space.time * 0.03);
-    let size = 1.0 - 0.05 * strand;
-    (
-        space.width * (0.5 + 0.47 * size * across),
-        space.height * (0.5 + 0.47 * size * down),
-    )
 }
 
 fn wave_rows(height: f32) -> f32 {
